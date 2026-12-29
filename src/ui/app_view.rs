@@ -2,6 +2,7 @@ use crate::artwork::{
     ArtworkCache, CachedArtwork, fetch_and_decode, placeholder_accent_for,
 };
 use crate::audio::{AudioEngine, AudioEvent};
+use crate::browser_session::{self, ImportedSession};
 use crate::config::{config_path, load_config, save_config};
 use crate::models::{
     AppConfig, AuthMode, AuthStatus, NavTab, PagedResult, PlaybackStatus, PlayerSnapshot, Playlist,
@@ -60,6 +61,7 @@ enum AppMessage {
     AuthUpdated(AuthStatus),
     TokensRefreshed(OAuthTokenSet),
     OAuthLoginFinished(Result<OAuthTokenSet, String>),
+    BrowserSessionImported(Result<ImportedSession, String>),
     CredentialsSaved,
     SearchLoaded(String, Result<Vec<Track>, String>),
     LikesLoaded {
@@ -119,6 +121,7 @@ pub struct SoundrustApp {
     show_token: bool,
     oauth_in_progress: bool,
     oauth_cancel_tx: Option<oneshot::Sender<()>>,
+    importing_browser: bool,
 
     auth: AuthStatus,
     using_demo: bool,
@@ -238,6 +241,7 @@ impl SoundrustApp {
             show_token: false,
             oauth_in_progress: false,
             oauth_cancel_tx: None,
+            importing_browser: false,
             auth: AuthStatus {
                 client_id_ready: false,
                 authenticated: false,
@@ -447,6 +451,22 @@ impl SoundrustApp {
                             self.show_toast("Signed in with SoundCloud OAuth 2.1", false);
                         }
                         self.bootstrap_sync();
+                    }
+                    Err(err) => {
+                        self.show_toast(err, true);
+                    }
+                }
+            }
+            AppMessage::BrowserSessionImported(res) => {
+                self.importing_browser = false;
+                match res {
+                    Ok(session) => {
+                        self.oauth_token_input = session.token;
+                        self.save_credentials();
+                        self.show_toast(
+                            format!("Imported SoundCloud session from {} — connecting...", session.source),
+                            false,
+                        );
                     }
                     Err(err) => {
                         self.show_toast(err, true);
@@ -1061,7 +1081,15 @@ impl SoundrustApp {
 
     fn save_credentials(&mut self) {
         let cid = Some(self.client_id_input.trim().to_string()).filter(|s| !s.is_empty());
-        let tok = Some(self.oauth_token_input.trim().to_string()).filter(|s| !s.is_empty());
+        let raw_tok = self.oauth_token_input.trim();
+        let tok = if raw_tok.is_empty() {
+            None
+        } else {
+            let cleaned = browser_session::clean_oauth_token(raw_tok)
+                .unwrap_or_else(|| raw_tok.to_string());
+            self.oauth_token_input = cleaned.clone();
+            Some(cleaned)
+        };
         let mode = if tok.is_some() {
             AuthMode::ApiV2Token
         } else {
@@ -1087,6 +1115,38 @@ impl SoundrustApp {
             let _ = tx.send(AppMessage::CredentialsSaved);
         });
         self.show_toast("Credentials saved and refreshing session", false);
+    }
+
+    fn import_browser_session(&mut self) {
+        if self.importing_browser {
+            return;
+        }
+        self.importing_browser = true;
+        self.show_toast("Scanning local browsers for soundcloud.com session...", false);
+        let tx = self.msg_tx.clone();
+        self.rt.spawn(async move {
+            let res = tokio::task::spawn_blocking(browser_session::import_from_browsers)
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|inner| inner.map_err(|e| e.to_string()));
+            let _ = tx.send(AppMessage::BrowserSessionImported(res));
+        });
+    }
+
+    fn paste_and_connect(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            self.show_toast("Clipboard is empty", true);
+            return;
+        };
+        let Some(token) = browser_session::clean_oauth_token(&text) else {
+            self.show_toast(
+                "Clipboard does not contain a valid oauth_token cookie value",
+                true,
+            );
+            return;
+        };
+        self.oauth_token_input = token;
+        self.save_credentials();
     }
 
     fn start_oauth_login(&mut self) {
@@ -2823,7 +2883,7 @@ impl SoundrustApp {
             } else if playlists.is_empty() {
                 self.render_empty_card(
                     "No playlists loaded",
-                    "Sign in via Official OAuth 2.1 (SoundCloud / Google / Apple) or paste an OAuth token in Settings.",
+                    "Sign in via your browser (Settings → Import from browser) or paste an OAuth token.",
                 )
                 .into_any_element()
             } else {
@@ -3122,7 +3182,7 @@ impl SoundrustApp {
                     if authed {
                         "Tracks you like on SoundCloud will appear here."
                     } else {
-                        "Sign in via Official OAuth 2.1 (SoundCloud / Google / Apple) or paste an OAuth token in Settings."
+                        "Sign in via your browser (Settings → Import from browser) or paste an OAuth token."
                     },
                 )
                 .into_any_element()
@@ -3428,6 +3488,7 @@ impl SoundrustApp {
         };
         let authed = self.auth.authenticated;
         let oauth_busy = self.oauth_in_progress;
+        let importing = self.importing_browser;
 
         let cfg_path = config_path()
             .map(|p| p.display().to_string())
@@ -3470,7 +3531,7 @@ impl SoundrustApp {
                                 div()
                                     .text_size(px(14.0))
                                     .text_color(Theme::text_secondary())
-                                    .child("Sign in via official SoundCloud OAuth 2.1 (supports Google, Apple, and email) or paste an api-v2 session token."),
+                                    .child("Sign in on soundcloud.com with SoundCloud, Google, or Apple and import your session — no Artist Pro subscription required."),
                             ),
                     )
                     .child(
@@ -3522,7 +3583,7 @@ impl SoundrustApp {
                             .p(px(22.0))
                             .flex()
                             .flex_col()
-                            .gap(px(14.0))
+                            .gap(px(16.0))
                             .child(
                                 div()
                                     .flex()
@@ -3539,240 +3600,67 @@ impl SoundrustApp {
                                                     .text_size(px(18.0))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(Theme::text_primary())
-                                                    .child("Official OAuth 2.1 (SoundCloud / Google / Apple)"),
+                                                    .child("SoundCloud Account (Free · SoundCloud / Google / Apple)"),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(px(12.5))
                                                     .text_color(Theme::text_muted())
-                                                    .child("Opens secure.soundcloud.com in your system browser with PKCE, so Google, Apple, and SoundCloud sign-in work natively."),
+                                                    .child("Step 1: Sign in in your normal browser. Step 2: Click 'Import from browser' to load your likes, playlists, and stream automatically."),
                                             ),
-                                    )
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
                                     .child(
-                                        obsidian_btn("open-sc-apps", "Register app ↗").on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                if let Err(err) = oauth::open_in_browser(SOUNDCLOUD_APPS_URL) {
-                                                    this.show_toast(err.to_string(), true);
+                                        obsidian_btn("open-sc-signin", "1. Open sign-in ↗")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                match oauth::open_in_browser(SOUNDCLOUD_SIGNIN_URL) {
+                                                    Ok(()) => this.show_toast(
+                                                        "Finish signing in on soundcloud.com, then click '2. Import from browser'",
+                                                        false,
+                                                    ),
+                                                    Err(err) => {
+                                                        this.show_toast(err.to_string(), true)
+                                                    }
                                                 }
                                                 cx.notify();
-                                            }),
-                                        ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap(px(14.0))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(6.0))
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(Theme::text_secondary())
-                                                    .child("OAuth Client ID"),
-                                            )
-                                            .child(
-                                                obsidian_well()
-                                                    .id("input-oauth-client-id")
-                                                    .h(px(40.0))
-                                                    .px(px(14.0))
-                                                    .rounded(px(10.0))
-                                                    .border_color(if ocid_focused {
-                                                        Theme::sc_orange()
-                                                    } else {
-                                                        Theme::hairline()
-                                                    })
-                                                    .flex()
-                                                    .items_center()
-                                                    .cursor_text()
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.active_input = ActiveInput::OAuthClientId;
-                                                        this.input_select_all = false;
-                                                        this.focus_handle.focus(window, cx);
-                                                        cx.notify();
-                                                    }))
-                                                    .text_size(px(12.5))
-                                                    .text_color(if self.oauth_client_id_input.is_empty() {
-                                                        Theme::text_muted()
-                                                    } else {
-                                                        Theme::text_primary()
-                                                    })
-                                                    .truncate()
-                                                    .child(ocid_display),
-                                            ),
+                                            })),
                                     )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(6.0))
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(Theme::text_secondary())
-                                                    .child("OAuth Client Secret"),
-                                            )
-                                            .child(
-                                                obsidian_well()
-                                                    .id("input-oauth-client-secret")
-                                                    .h(px(40.0))
-                                                    .px(px(14.0))
-                                                    .rounded(px(10.0))
-                                                    .border_color(if osec_focused {
-                                                        Theme::sc_orange()
-                                                    } else {
-                                                        Theme::hairline()
-                                                    })
-                                                    .flex()
-                                                    .items_center()
-                                                    .cursor_text()
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.active_input = ActiveInput::OAuthClientSecret;
-                                                        this.input_select_all = false;
-                                                        this.focus_handle.focus(window, cx);
-                                                        cx.notify();
-                                                    }))
-                                                    .text_size(px(12.5))
-                                                    .text_color(if self.oauth_client_secret_input.is_empty() {
-                                                        Theme::text_muted()
-                                                    } else {
-                                                        Theme::text_primary()
-                                                    })
-                                                    .truncate()
-                                                    .child(osec_display),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_end()
-                                    .gap(px(14.0))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(6.0))
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(Theme::text_secondary())
-                                                    .child("Callback Redirect URI (add this exact URL in your SoundCloud app)"),
-                                            )
-                                            .child(
-                                                obsidian_well()
-                                                    .id("input-oauth-redirect")
-                                                    .h(px(40.0))
-                                                    .px(px(14.0))
-                                                    .rounded(px(10.0))
-                                                    .border_color(if ored_focused {
-                                                        Theme::sc_orange()
-                                                    } else {
-                                                        Theme::hairline()
-                                                    })
-                                                    .flex()
-                                                    .items_center()
-                                                    .cursor_text()
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.active_input = ActiveInput::OAuthRedirectUri;
-                                                        this.input_select_all = false;
-                                                        this.focus_handle.focus(window, cx);
-                                                        cx.notify();
-                                                    }))
-                                                    .text_size(px(12.5))
-                                                    .text_color(if self.oauth_redirect_uri_input.is_empty() {
-                                                        Theme::text_muted()
-                                                    } else {
-                                                        Theme::text_primary()
-                                                    })
-                                                    .truncate()
-                                                    .child(ored_display),
-                                            ),
-                                    )
-                                    .when(oauth_busy, |el| {
-                                        el.child(
-                                            obsidian_btn("cancel-oauth-btn", "Cancel").on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.cancel_oauth_login();
-                                                    cx.notify();
-                                                }),
-                                            ),
-                                        )
-                                    })
                                     .child(
                                         primary_cta_btn(
-                                            "oauth-signin-btn",
-                                            if oauth_busy {
-                                                "Waiting for browser..."
+                                            "import-browser-btn",
+                                            if importing {
+                                                "Scanning browsers..."
                                             } else {
-                                                "Sign in with SoundCloud / Google"
+                                                "2. Import from browser"
                                             },
                                         )
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.start_oauth_login();
+                                            this.import_browser_session();
                                             cx.notify();
                                         })),
-                                    ),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(20.0))
-                    .items_stretch()
-                    .child(
-                        obsidian_slab()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(specular_meniscus(rim, 18.0))
-                            .child(
-                                div()
-                                    .p(px(22.0))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(16.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(10.0))
-                                            .child(
-                                                div()
-                                                    .text_size(px(18.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(Theme::text_primary())
-                                                    .child("Session token (api-v2)"),
-                                            )
-                                            .child(
-                                                obsidian_btn("open-sc-signin", "Open sign-in ↗")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        if let Err(err) =
-                                                            oauth::open_in_browser(SOUNDCLOUD_SIGNIN_URL)
-                                                        {
-                                                            this.show_toast(err.to_string(), true);
-                                                        }
-                                                        cx.notify();
-                                                    })),
-                                            ),
                                     )
                                     .child(
+                                        obsidian_btn("paste-connect-btn", "Paste & connect")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.paste_and_connect(cx);
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(hairline_h())
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(14.0))
+                                    .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .flex()
                                             .flex_col()
                                             .gap(px(6.0))
@@ -3815,6 +3703,8 @@ impl SoundrustApp {
                                     )
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .flex()
                                             .flex_col()
                                             .gap(px(6.0))
@@ -3881,57 +3771,279 @@ impl SoundrustApp {
                                                     .truncate()
                                                     .child(tok_display),
                                             ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .id("discover-cid-link")
+                                            .text_size(px(12.5))
+                                            .text_color(Theme::text_secondary())
+                                            .cursor_pointer()
+                                            .hover(|s| s.text_color(Theme::text_primary()))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.discover_client_id();
+                                                cx.notify();
+                                            }))
+                                            .child(if self.discovering_cid {
+                                                "Discovering..."
+                                            } else {
+                                                "Auto-discover client ID"
+                                            }),
                                     )
                                     .child(
                                         div()
-                                            .pt(px(4.0))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                obsidian_btn("clear-creds", "Clear").on_click(
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.client_id_input.clear();
+                                                        this.oauth_token_input.clear();
+                                                        this.save_credentials();
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                            )
+                                            .child(
+                                                primary_cta_btn("save-creds", "Save and connect")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.save_credentials();
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(20.0))
+                    .items_stretch()
+                    .child(
+                        obsidian_slab()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(specular_meniscus(rim, 18.0))
+                            .child(
+                                div()
+                                    .p(px(22.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
                                             .flex()
                                             .items_center()
                                             .justify_between()
                                             .gap(px(12.0))
                                             .child(
                                                 div()
-                                                    .id("discover-cid-link")
-                                                    .text_size(px(12.5))
-                                                    .text_color(Theme::text_secondary())
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.text_color(Theme::text_primary()))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.discover_client_id();
-                                                        cx.notify();
-                                                    }))
-                                                    .child(if self.discovering_cid {
-                                                        "Discovering..."
-                                                    } else {
-                                                        "Auto-discover client ID"
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
                                                     .flex()
-                                                    .items_center()
-                                                    .gap(px(8.0))
+                                                    .flex_col()
+                                                    .gap(px(2.0))
                                                     .child(
-                                                        obsidian_btn("clear-creds", "Clear")
-                                                            .on_click(cx.listener(
-                                                                |this, _, _, cx| {
-                                                                    this.client_id_input.clear();
-                                                                    this.oauth_token_input.clear();
-                                                                    this.save_credentials();
-                                                                    cx.notify();
-                                                                },
-                                                            )),
+                                                        div()
+                                                            .text_size(px(18.0))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(Theme::text_primary())
+                                                            .child("Official OAuth 2.1 (Artist Pro)"),
                                                     )
                                                     .child(
-                                                        primary_cta_btn(
-                                                            "save-creds",
-                                                            "Save and connect",
-                                                        )
+                                                        div()
+                                                            .text_size(px(12.5))
+                                                            .text_color(Theme::text_muted())
+                                                            .child("SoundCloud requires an active Artist Pro subscription to register apps at soundcloud.com/you/apps."),
+                                                    ),
+                                            )
+                                            .child(
+                                                obsidian_btn("open-sc-apps", "Apps ↗").on_click(
+                                                    cx.listener(|this, _, _, cx| {
+                                                        if let Err(err) =
+                                                            oauth::open_in_browser(SOUNDCLOUD_APPS_URL)
+                                                        {
+                                                            this.show_toast(err.to_string(), true);
+                                                        }
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(Theme::text_secondary())
+                                                    .child("OAuth Client ID"),
+                                            )
+                                            .child(
+                                                obsidian_well()
+                                                    .id("input-oauth-client-id")
+                                                    .h(px(36.0))
+                                                    .px(px(12.0))
+                                                    .rounded(px(10.0))
+                                                    .border_color(if ocid_focused {
+                                                        Theme::sc_orange()
+                                                    } else {
+                                                        Theme::hairline()
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .cursor_text()
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.active_input =
+                                                            ActiveInput::OAuthClientId;
+                                                        this.input_select_all = false;
+                                                        this.focus_handle.focus(window, cx);
+                                                        cx.notify();
+                                                    }))
+                                                    .text_size(px(12.5))
+                                                    .text_color(
+                                                        if self.oauth_client_id_input.is_empty() {
+                                                            Theme::text_muted()
+                                                        } else {
+                                                            Theme::text_primary()
+                                                        },
+                                                    )
+                                                    .truncate()
+                                                    .child(ocid_display),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(Theme::text_secondary())
+                                                    .child("OAuth Client Secret"),
+                                            )
+                                            .child(
+                                                obsidian_well()
+                                                    .id("input-oauth-client-secret")
+                                                    .h(px(36.0))
+                                                    .px(px(12.0))
+                                                    .rounded(px(10.0))
+                                                    .border_color(if osec_focused {
+                                                        Theme::sc_orange()
+                                                    } else {
+                                                        Theme::hairline()
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .cursor_text()
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.active_input =
+                                                            ActiveInput::OAuthClientSecret;
+                                                        this.input_select_all = false;
+                                                        this.focus_handle.focus(window, cx);
+                                                        cx.notify();
+                                                    }))
+                                                    .text_size(px(12.5))
+                                                    .text_color(
+                                                        if self.oauth_client_secret_input.is_empty()
+                                                        {
+                                                            Theme::text_muted()
+                                                        } else {
+                                                            Theme::text_primary()
+                                                        },
+                                                    )
+                                                    .truncate()
+                                                    .child(osec_display),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(Theme::text_secondary())
+                                                    .child("Callback Redirect URI"),
+                                            )
+                                            .child(
+                                                obsidian_well()
+                                                    .id("input-oauth-redirect")
+                                                    .h(px(36.0))
+                                                    .px(px(12.0))
+                                                    .rounded(px(10.0))
+                                                    .border_color(if ored_focused {
+                                                        Theme::sc_orange()
+                                                    } else {
+                                                        Theme::hairline()
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .cursor_text()
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.active_input =
+                                                            ActiveInput::OAuthRedirectUri;
+                                                        this.input_select_all = false;
+                                                        this.focus_handle.focus(window, cx);
+                                                        cx.notify();
+                                                    }))
+                                                    .text_size(px(12.5))
+                                                    .text_color(
+                                                        if self.oauth_redirect_uri_input.is_empty()
+                                                        {
+                                                            Theme::text_muted()
+                                                        } else {
+                                                            Theme::text_primary()
+                                                        },
+                                                    )
+                                                    .truncate()
+                                                    .child(ored_display),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .pt(px(2.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_end()
+                                            .gap(px(8.0))
+                                            .when(oauth_busy, |el| {
+                                                el.child(
+                                                    obsidian_btn("cancel-oauth-btn", "Cancel")
                                                         .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.save_credentials();
+                                                            this.cancel_oauth_login();
                                                             cx.notify();
                                                         })),
-                                                    ),
+                                                )
+                                            })
+                                            .child(
+                                                obsidian_btn(
+                                                    "oauth-signin-btn",
+                                                    if oauth_busy {
+                                                        "Waiting..."
+                                                    } else {
+                                                        "Sign in with OAuth 2.1"
+                                                    },
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.start_oauth_login();
+                                                    cx.notify();
+                                                })),
                                             ),
                                     ),
                             ),
@@ -4095,13 +4207,13 @@ impl SoundrustApp {
                                 div()
                                     .text_size(px(13.0))
                                     .text_color(Theme::text_secondary())
-                                    .child("2. Official OAuth 2.1: register an app at soundcloud.com/you/apps, add the callback URI, and click Sign in to authenticate with SoundCloud, Google, or Apple in your browser."),
+                                    .child("2. Free sign-in (works with Google, Apple & email): click '1. Open sign-in', log in on soundcloud.com, then click '2. Import from browser' (supports Firefox/Zen/LibreWolf/Chrome/Brave/Chromium/Edge)."),
                             )
                             .child(
                                 div()
                                     .text_size(px(13.0))
                                     .text_color(Theme::text_secondary())
-                                    .child("3. No developer app? Click Open sign-in, copy the oauth_token cookie from soundcloud.com DevTools, and save it under Session token (api-v2)."),
+                                    .child("3. Manual fallback: copy oauth_token from DevTools cookies and click 'Paste & connect'. Official OAuth 2.1 app registration on SoundCloud requires Artist Pro."),
                             ),
                     ),
             )
@@ -4851,7 +4963,7 @@ impl SoundrustApp {
                 .absolute()
                 .right(px(24.0))
                 .bottom(px(110.0))
-                .max_w(px(400.0))
+                .max_w(px(520.0))
                 .child(
                     obsidian_prism()
                         .rounded(px(12.0))
@@ -4881,10 +4993,11 @@ impl SoundrustApp {
                                 )
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(Theme::text_primary())
-                                        .truncate()
                                         .child(toast.text.clone()),
                                 ),
                         ),
