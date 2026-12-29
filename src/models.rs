@@ -33,6 +33,10 @@ pub struct Track {
     pub playback_count: u64,
     pub likes_count: u64,
     pub transcodings: Vec<Transcoding>,
+    #[serde(default)]
+    pub track_authorization: Option<String>,
+    #[serde(default)]
+    pub official_stream_url: Option<String>,
     pub streamable: bool,
     pub is_preview_only: bool,
     pub is_demo: bool,
@@ -78,6 +82,10 @@ pub struct Playlist {
     pub track_count: usize,
     pub duration_ms: u64,
     pub tracks: Vec<Track>,
+    #[serde(default)]
+    pub track_ids: Vec<u64>,
+    #[serde(default)]
+    pub needs_hydration: bool,
 }
 
 impl Playlist {
@@ -140,10 +148,34 @@ fn default_dynamic_rim() -> bool {
     true
 }
 
+fn default_redirect_uri() -> String {
+    "http://127.0.0.1:42069/callback".to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AuthMode {
+    #[default]
+    None,
+    ApiV2Token,
+    OfficialOAuth21,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub client_id: Option<String>,
     pub oauth_token: Option<String>,
+    #[serde(default)]
+    pub auth_mode: AuthMode,
+    #[serde(default)]
+    pub oauth_client_id: Option<String>,
+    #[serde(default)]
+    pub oauth_client_secret: Option<String>,
+    #[serde(default = "default_redirect_uri")]
+    pub oauth_redirect_uri: String,
+    #[serde(default)]
+    pub oauth_refresh_token: Option<String>,
+    #[serde(default)]
+    pub oauth_expires_at: Option<u64>,
     pub volume: f32,
     pub recent_searches: Vec<String>,
     #[serde(default = "default_dynamic_rim")]
@@ -155,6 +187,12 @@ impl Default for AppConfig {
         Self {
             client_id: None,
             oauth_token: None,
+            auth_mode: AuthMode::None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_redirect_uri: default_redirect_uri(),
+            oauth_refresh_token: None,
+            oauth_expires_at: None,
             volume: 0.78,
             recent_searches: Vec::new(),
             dynamic_rim: true,
@@ -166,8 +204,16 @@ impl Default for AppConfig {
 pub struct AuthStatus {
     pub client_id_ready: bool,
     pub authenticated: bool,
+    pub auth_mode: AuthMode,
+    pub user_id: Option<u64>,
     pub username: Option<String>,
     pub mode_label: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PagedResult<T> {
+    pub items: Vec<T>,
+    pub next_href: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

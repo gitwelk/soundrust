@@ -1,7 +1,9 @@
 mod artwork;
 mod audio;
+mod browser_session;
 mod config;
 mod models;
+mod oauth;
 mod soundcloud;
 mod theme;
 mod ui;

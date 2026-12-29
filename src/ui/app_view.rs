@@ -4,10 +4,11 @@ use crate::artwork::{
 use crate::audio::{AudioEngine, AudioEvent};
 use crate::config::{config_path, load_config, save_config};
 use crate::models::{
-    AppConfig, AuthStatus, NavTab, PlaybackStatus, PlayerSnapshot, Playlist, Track, WaveformData,
-    format_seconds,
+    AppConfig, AuthMode, AuthStatus, NavTab, PagedResult, PlaybackStatus, PlayerSnapshot, Playlist,
+    Track, WaveformData, format_seconds,
 };
-use crate::soundcloud::{SoundCloudClient, demo_playlists, demo_tracks};
+use crate::oauth::{self, OAuthTokenSet, SOUNDCLOUD_APPS_URL, SOUNDCLOUD_SIGNIN_URL};
+use crate::soundcloud::{SoundCloudClient, demo_playlists, demo_tracks, fetch_waveform};
 use crate::theme::Theme;
 use crate::ui::components::{
     SeekCallback, brand_mark, cover_art, eq_bars, hairline_h, hairline_v, mirrored_waveform,
@@ -15,14 +16,15 @@ use crate::ui::components::{
     obsidian_well, play_orb, primary_cta_btn, specular_meniscus,
 };
 use gpui::{
-    App, Context, Div, FocusHandle, Focusable, FontWeight, Hsla, IntoElement, KeyDownEvent,
-    MouseButton, ParentElement, Render, SharedString, Styled, Window, div, linear_color_stop,
-    linear_gradient, prelude::*, px,
+    App, ClipboardItem, Context, Div, FocusHandle, Focusable, FontWeight, Hsla, IntoElement,
+    KeyDownEvent, MouseButton, ParentElement, Render, SharedString, Styled, Window, div,
+    linear_color_stop, linear_gradient, prelude::*, px,
 };
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use tokio::runtime::Runtime;
+use tokio::sync::oneshot;
 
 const WAVEFORM_BARS: usize = 64;
 const STREAM_WAVE_BARS: usize = 44;
@@ -34,6 +36,9 @@ enum ActiveInput {
     Search,
     ClientId,
     OAuthToken,
+    OAuthClientId,
+    OAuthClientSecret,
+    OAuthRedirectUri,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,10 +56,26 @@ enum InspectorTab {
 
 enum AppMessage {
     ChartsLoaded(Result<Vec<Track>, String>, Option<String>),
+    StreamLoaded(Result<Vec<Track>, String>),
     AuthUpdated(AuthStatus),
+    TokensRefreshed(OAuthTokenSet),
+    OAuthLoginFinished(Result<OAuthTokenSet, String>),
+    CredentialsSaved,
     SearchLoaded(String, Result<Vec<Track>, String>),
-    LikesLoaded(Result<Vec<Track>, String>),
-    PlaylistsLoaded(Result<Vec<Playlist>, String>),
+    LikesLoaded {
+        append: bool,
+        result: Result<PagedResult<Track>, String>,
+    },
+    PlaylistsLoaded {
+        append: bool,
+        result: Result<PagedResult<Playlist>, String>,
+    },
+    PlaylistHydrated(Result<Playlist, String>),
+    LikeSynced {
+        track: Track,
+        desired_liked: bool,
+        result: Result<(), String>,
+    },
     ClientIdDiscovered(Result<String, String>),
     ArtworkLoaded(String, Option<CachedArtwork>),
     WaveformLoaded(u64, WaveformData),
@@ -91,21 +112,33 @@ pub struct SoundrustApp {
     search_query: String,
     client_id_input: String,
     oauth_token_input: String,
+    oauth_client_id_input: String,
+    oauth_client_secret_input: String,
+    oauth_redirect_uri_input: String,
+    input_select_all: bool,
     show_token: bool,
+    oauth_in_progress: bool,
+    oauth_cancel_tx: Option<oneshot::Sender<()>>,
 
     auth: AuthStatus,
     using_demo: bool,
     loading_discover: bool,
     loading_search: bool,
     loading_likes: bool,
+    loading_more_likes: bool,
     loading_playlists: bool,
+    loading_more_playlists: bool,
+    loading_playlist_detail: bool,
     discovering_cid: bool,
 
     discover_tracks: Vec<Track>,
+    stream_tracks: Vec<Track>,
     search_results: Vec<Track>,
     likes: Vec<Track>,
+    likes_next_href: Option<String>,
     liked_ids: HashSet<u64>,
     playlists: Vec<Playlist>,
+    playlists_next_href: Option<String>,
     selected_playlist: Option<Playlist>,
 
     queue: Vec<Track>,
@@ -130,7 +163,15 @@ impl Focusable for SoundrustApp {
 impl SoundrustApp {
     pub fn new(rt: Arc<Runtime>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let config = load_config();
-        let client = SoundCloudClient::new(config.client_id.clone(), config.oauth_token.clone());
+        let client = SoundCloudClient::new(
+            config.client_id.clone(),
+            config.oauth_token.clone(),
+            config.auth_mode,
+            config.oauth_client_id.clone(),
+            config.oauth_client_secret.clone(),
+            config.oauth_refresh_token.clone(),
+            config.oauth_expires_at,
+        );
         let audio = {
             let _guard = rt.enter();
             AudioEngine::spawn(config.volume)
@@ -175,6 +216,10 @@ impl SoundrustApp {
             audio,
             client_id_input: config.client_id.clone().unwrap_or_default(),
             oauth_token_input: config.oauth_token.clone().unwrap_or_default(),
+            oauth_client_id_input: config.oauth_client_id.clone().unwrap_or_default(),
+            oauth_client_secret_input: config.oauth_client_secret.clone().unwrap_or_default(),
+            oauth_redirect_uri_input: config.oauth_redirect_uri.clone(),
+            input_select_all: false,
             player: PlayerSnapshot {
                 volume: config.volume,
                 ..Default::default()
@@ -191,9 +236,13 @@ impl SoundrustApp {
             active_input: ActiveInput::None,
             search_query: String::new(),
             show_token: false,
+            oauth_in_progress: false,
+            oauth_cancel_tx: None,
             auth: AuthStatus {
                 client_id_ready: false,
                 authenticated: false,
+                auth_mode: AuthMode::None,
+                user_id: None,
                 username: None,
                 mode_label: "Connecting...".to_string(),
             },
@@ -201,13 +250,19 @@ impl SoundrustApp {
             loading_discover: true,
             loading_search: false,
             loading_likes: false,
+            loading_more_likes: false,
             loading_playlists: false,
+            loading_more_playlists: false,
+            loading_playlist_detail: false,
             discovering_cid: false,
             discover_tracks: initial_tracks.clone(),
+            stream_tracks: initial_tracks.clone(),
             search_results: Vec::new(),
             likes: Vec::new(),
+            likes_next_href: None,
             liked_ids: HashSet::new(),
             playlists: initial_playlists,
+            playlists_next_href: None,
             selected_playlist: None,
             queue: initial_tracks,
             current_index: None,
@@ -237,8 +292,14 @@ impl SoundrustApp {
         if tab == NavTab::Playlists {
             self.selected_playlist =
                 playlist_id.and_then(|id| self.playlists.iter().find(|p| p.id == id).cloned());
+            if let Some(pl) = self.selected_playlist.clone()
+                && pl.needs_hydration
+            {
+                self.hydrate_playlist(pl);
+            }
         } else {
             self.selected_playlist = None;
+            self.loading_playlist_detail = false;
         }
         if push_history {
             self.nav_history.truncate(self.nav_history_idx + 1);
@@ -269,10 +330,33 @@ impl SoundrustApp {
         let tx = self.msg_tx.clone();
         self.rt.spawn(async move {
             let status = client.auth_status().await;
-            let _ = tx.send(AppMessage::AuthUpdated(status));
+            if let Some(tokens) = client.take_refreshed_tokens().await {
+                let _ = tx.send(AppMessage::TokensRefreshed(tokens));
+            }
+            let _ = tx.send(AppMessage::AuthUpdated(status.clone()));
             let res = client.fetch_charts(20).await.map_err(|e| e.to_string());
             let cid = client.current_client_id().await;
             let _ = tx.send(AppMessage::ChartsLoaded(res, cid));
+            if status.authenticated {
+                let stream_res = client.fetch_stream(24).await.map_err(|e| e.to_string());
+                if let Some(tokens) = client.take_refreshed_tokens().await {
+                    let _ = tx.send(AppMessage::TokensRefreshed(tokens));
+                }
+                let _ = tx.send(AppMessage::StreamLoaded(stream_res));
+            }
+        });
+    }
+
+    fn hydrate_playlist(&mut self, playlist: Playlist) {
+        self.loading_playlist_detail = true;
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        self.rt.spawn(async move {
+            let res = client.hydrate_playlist(&playlist).await.map_err(|e| e.to_string());
+            if let Some(tokens) = client.take_refreshed_tokens().await {
+                let _ = tx.send(AppMessage::TokensRefreshed(tokens));
+            }
+            let _ = tx.send(AppMessage::PlaylistHydrated(res));
         });
     }
 
@@ -296,6 +380,9 @@ impl SoundrustApp {
                         if self.current_track.is_none() {
                             self.queue = tracks.clone();
                         }
+                        if !self.auth.authenticated || self.stream_tracks.iter().all(|t| t.is_demo) {
+                            self.stream_tracks = tracks.clone();
+                        }
                         self.discover_tracks = tracks;
                         self.auth.client_id_ready = true;
                         if !self.auth.authenticated {
@@ -314,12 +401,70 @@ impl SoundrustApp {
                     }
                 }
             }
+            AppMessage::StreamLoaded(res) => {
+                if let Ok(tracks) = res
+                    && !tracks.is_empty()
+                {
+                    self.using_demo = false;
+                    for track in &tracks {
+                        self.request_artwork(track);
+                    }
+                    self.stream_tracks = tracks;
+                }
+            }
+            AppMessage::TokensRefreshed(tokens) => {
+                self.config.oauth_token = Some(tokens.access_token.clone());
+                self.oauth_token_input = tokens.access_token;
+                if let Some(refresh) = tokens.refresh_token {
+                    self.config.oauth_refresh_token = Some(refresh);
+                }
+                if let Some(exp) = tokens.expires_at {
+                    self.config.oauth_expires_at = Some(exp);
+                }
+                let _ = save_config(&self.config);
+            }
+            AppMessage::OAuthLoginFinished(res) => {
+                self.oauth_in_progress = false;
+                self.oauth_cancel_tx = None;
+                match res {
+                    Ok(tokens) => {
+                        self.config.auth_mode = AuthMode::OfficialOAuth21;
+                        self.config.oauth_token = Some(tokens.access_token.clone());
+                        self.oauth_token_input = tokens.access_token;
+                        self.config.oauth_client_id =
+                            Some(self.oauth_client_id_input.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                        self.config.oauth_client_secret =
+                            Some(self.oauth_client_secret_input.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                        self.config.oauth_redirect_uri =
+                            self.oauth_redirect_uri_input.trim().to_string();
+                        self.config.oauth_refresh_token = tokens.refresh_token;
+                        self.config.oauth_expires_at = tokens.expires_at;
+                        if let Err(err) = save_config(&self.config) {
+                            self.show_toast(format!("Signed in, failed to save config: {err}"), true);
+                        } else {
+                            self.show_toast("Signed in with SoundCloud OAuth 2.1", false);
+                        }
+                        self.bootstrap_sync();
+                    }
+                    Err(err) => {
+                        self.show_toast(err, true);
+                    }
+                }
+            }
+            AppMessage::CredentialsSaved => {
+                self.bootstrap_sync();
+            }
             AppMessage::AuthUpdated(status) => {
                 let authed = status.authenticated;
                 self.auth = status;
                 if authed {
                     self.refresh_likes();
                     self.refresh_playlists();
+                } else {
+                    self.likes_next_href = None;
+                    self.playlists_next_href = None;
                 }
             }
             AppMessage::SearchLoaded(query, res) => {
@@ -351,35 +496,96 @@ impl SoundrustApp {
                     }
                 }
             }
-            AppMessage::LikesLoaded(res) => {
+            AppMessage::LikesLoaded { append, result } => {
                 self.loading_likes = false;
-                match res {
-                    Ok(tracks) => {
-                        self.liked_ids = tracks.iter().map(|t| t.id).collect();
-                        for track in &tracks {
+                self.loading_more_likes = false;
+                match result {
+                    Ok(page) => {
+                        for track in &page.items {
                             self.request_artwork(track);
+                            self.liked_ids.insert(track.id);
                         }
-                        self.likes = tracks;
+                        if append {
+                            let existing: HashSet<u64> = self.likes.iter().map(|t| t.id).collect();
+                            for t in page.items {
+                                if !existing.contains(&t.id) {
+                                    self.likes.push(t);
+                                }
+                            }
+                        } else {
+                            self.liked_ids = page.items.iter().map(|t| t.id).collect();
+                            self.likes = page.items;
+                        }
+                        self.likes_next_href = page.next_href;
                     }
                     Err(err) => self.show_toast(err, true),
                 }
             }
-            AppMessage::PlaylistsLoaded(res) => {
+            AppMessage::PlaylistsLoaded { append, result } => {
                 self.loading_playlists = false;
-                match res {
-                    Ok(pls) => {
-                        for pl in &pls {
+                self.loading_more_playlists = false;
+                match result {
+                    Ok(page) => {
+                        for pl in &page.items {
                             if let Some(url) = pl.display_artwork() {
                                 self.request_artwork_url(url);
                             }
                         }
-                        if let Some(sel) = &self.selected_playlist {
-                            self.selected_playlist =
-                                pls.iter().find(|p| p.id == sel.id).cloned();
+                        if append {
+                            let existing: HashSet<u64> =
+                                self.playlists.iter().map(|p| p.id).collect();
+                            for pl in page.items {
+                                if !existing.contains(&pl.id) {
+                                    self.playlists.push(pl);
+                                }
+                            }
+                        } else {
+                            self.playlists = page.items;
                         }
-                        self.playlists = pls;
+                        if let Some(sel) = &self.selected_playlist
+                            && let Some(fresh) = self.playlists.iter().find(|p| p.id == sel.id)
+                            && (!fresh.needs_hydration || sel.tracks.is_empty())
+                        {
+                            self.selected_playlist = Some(fresh.clone());
+                        }
+                        self.playlists_next_href = page.next_href;
                     }
                     Err(err) => self.show_toast(err, true),
+                }
+            }
+            AppMessage::PlaylistHydrated(res) => {
+                self.loading_playlist_detail = false;
+                match res {
+                    Ok(pl) => {
+                        for t in &pl.tracks {
+                            self.request_artwork(t);
+                        }
+                        if let Some(slot) = self.playlists.iter_mut().find(|p| p.id == pl.id) {
+                            *slot = pl.clone();
+                        }
+                        if self.selected_playlist.as_ref().map(|p| p.id) == Some(pl.id) {
+                            self.selected_playlist = Some(pl);
+                        }
+                    }
+                    Err(err) => self.show_toast(format!("Failed to load full playlist: {err}"), true),
+                }
+            }
+            AppMessage::LikeSynced {
+                track,
+                desired_liked,
+                result,
+            } => {
+                if let Err(err) = result {
+                    if desired_liked {
+                        self.liked_ids.remove(&track.id);
+                        self.likes.retain(|t| t.id != track.id);
+                    } else {
+                        self.liked_ids.insert(track.id);
+                        if !self.likes.iter().any(|t| t.id == track.id) {
+                            self.likes.insert(0, track);
+                        }
+                    }
+                    self.show_toast(format!("Could not sync like: {err}"), true);
                 }
             }
             AppMessage::ClientIdDiscovered(res) => {
@@ -481,7 +687,7 @@ impl SoundrustApp {
         let track_id = track.id;
         let tx = self.msg_tx.clone();
         self.rt.spawn(async move {
-            let wf = fetch_waveform_static(&url, track_id, WAVEFORM_BARS).await;
+            let wf = fetch_waveform(&url, track_id, WAVEFORM_BARS).await;
             let _ = tx.send(AppMessage::WaveformLoaded(track_id, wf));
         });
     }
@@ -694,14 +900,39 @@ impl SoundrustApp {
     }
 
     fn toggle_like(&mut self, track: &Track) {
-        if self.liked_ids.contains(&track.id) {
+        let was_liked = self.liked_ids.contains(&track.id);
+        let desired_liked = !was_liked;
+        if was_liked {
             self.liked_ids.remove(&track.id);
             self.likes.retain(|t| t.id != track.id);
             self.show_toast(format!("Removed \"{}\" from likes", track.title), false);
         } else {
             self.liked_ids.insert(track.id);
-            self.likes.insert(0, track.clone());
+            if !self.likes.iter().any(|t| t.id == track.id) {
+                self.likes.insert(0, track.clone());
+            }
             self.show_toast(format!("Saved \"{}\" to likes", track.title), false);
+        }
+
+        if self.auth.authenticated && !track.is_demo {
+            let client = self.client.clone();
+            let tx = self.msg_tx.clone();
+            let user_id = self.auth.user_id;
+            let track_clone = track.clone();
+            self.rt.spawn(async move {
+                let result = client
+                    .set_track_liked(user_id, track_clone.id, desired_liked)
+                    .await
+                    .map_err(|e| e.to_string());
+                if let Some(tokens) = client.take_refreshed_tokens().await {
+                    let _ = tx.send(AppMessage::TokensRefreshed(tokens));
+                }
+                let _ = tx.send(AppMessage::LikeSynced {
+                    track: track_clone,
+                    desired_liked,
+                    result,
+                });
+            });
         }
     }
 
@@ -740,11 +971,43 @@ impl SoundrustApp {
             return;
         }
         self.loading_likes = true;
+        self.likes_next_href = None;
         let client = self.client.clone();
         let tx = self.msg_tx.clone();
         self.rt.spawn(async move {
-            let res = client.fetch_likes(30).await.map_err(|e| e.to_string());
-            let _ = tx.send(AppMessage::LikesLoaded(res));
+            let result = client.fetch_likes_page(None, 50).await.map_err(|e| e.to_string());
+            if let Some(tokens) = client.take_refreshed_tokens().await {
+                let _ = tx.send(AppMessage::TokensRefreshed(tokens));
+            }
+            let _ = tx.send(AppMessage::LikesLoaded {
+                append: false,
+                result,
+            });
+        });
+    }
+
+    fn load_more_likes(&mut self) {
+        let Some(next) = self.likes_next_href.clone() else {
+            return;
+        };
+        if self.loading_more_likes {
+            return;
+        }
+        self.loading_more_likes = true;
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        self.rt.spawn(async move {
+            let result = client
+                .fetch_likes_page(Some(&next), 50)
+                .await
+                .map_err(|e| e.to_string());
+            if let Some(tokens) = client.take_refreshed_tokens().await {
+                let _ = tx.send(AppMessage::TokensRefreshed(tokens));
+            }
+            let _ = tx.send(AppMessage::LikesLoaded {
+                append: true,
+                result,
+            });
         });
     }
 
@@ -753,32 +1016,152 @@ impl SoundrustApp {
             return;
         }
         self.loading_playlists = true;
+        self.playlists_next_href = None;
         let client = self.client.clone();
         let tx = self.msg_tx.clone();
         self.rt.spawn(async move {
-            let res = client
-                .fetch_playlists(24)
+            let result = client
+                .fetch_playlists_page(None, 30)
                 .await
                 .map_err(|e| e.to_string());
-            let _ = tx.send(AppMessage::PlaylistsLoaded(res));
+            if let Some(tokens) = client.take_refreshed_tokens().await {
+                let _ = tx.send(AppMessage::TokensRefreshed(tokens));
+            }
+            let _ = tx.send(AppMessage::PlaylistsLoaded {
+                append: false,
+                result,
+            });
+        });
+    }
+
+    fn load_more_playlists(&mut self) {
+        let Some(next) = self.playlists_next_href.clone() else {
+            return;
+        };
+        if self.loading_more_playlists {
+            return;
+        }
+        self.loading_more_playlists = true;
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        self.rt.spawn(async move {
+            let result = client
+                .fetch_playlists_page(Some(&next), 30)
+                .await
+                .map_err(|e| e.to_string());
+            if let Some(tokens) = client.take_refreshed_tokens().await {
+                let _ = tx.send(AppMessage::TokensRefreshed(tokens));
+            }
+            let _ = tx.send(AppMessage::PlaylistsLoaded {
+                append: true,
+                result,
+            });
         });
     }
 
     fn save_credentials(&mut self) {
         let cid = Some(self.client_id_input.trim().to_string()).filter(|s| !s.is_empty());
         let tok = Some(self.oauth_token_input.trim().to_string()).filter(|s| !s.is_empty());
+        let mode = if tok.is_some() {
+            AuthMode::ApiV2Token
+        } else {
+            AuthMode::None
+        };
         self.config.client_id = cid.clone();
         self.config.oauth_token = tok.clone();
+        self.config.auth_mode = mode;
+        self.config.oauth_refresh_token = None;
+        self.config.oauth_expires_at = None;
         if let Err(err) = save_config(&self.config) {
             self.show_toast(format!("Failed to save config: {err}"), true);
             return;
         }
         let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let oauth_cid = self.config.oauth_client_id.clone();
+        let oauth_sec = self.config.oauth_client_secret.clone();
         self.rt.spawn(async move {
-            client.update_credentials(cid, tok).await;
+            client
+                .update_credentials(cid, tok, mode, oauth_cid, oauth_sec, None, None)
+                .await;
+            let _ = tx.send(AppMessage::CredentialsSaved);
         });
         self.show_toast("Credentials saved and refreshing session", false);
-        self.bootstrap_sync();
+    }
+
+    fn start_oauth_login(&mut self) {
+        if self.oauth_in_progress {
+            return;
+        }
+        let oauth_cid = self.oauth_client_id_input.trim().to_string();
+        if oauth_cid.is_empty() {
+            self.show_toast("Enter your SoundCloud OAuth Client ID first", true);
+            return;
+        }
+        let oauth_secret = Some(self.oauth_client_secret_input.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let redirect_uri = {
+            let trimmed = self.oauth_redirect_uri_input.trim();
+            if trimmed.is_empty() {
+                "http://127.0.0.1:42069/callback".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        self.config.oauth_client_id = Some(oauth_cid.clone());
+        self.config.oauth_client_secret = oauth_secret.clone();
+        self.config.oauth_redirect_uri = redirect_uri.clone();
+        let _ = save_config(&self.config);
+
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        self.oauth_cancel_tx = Some(cancel_tx);
+        self.oauth_in_progress = true;
+        self.show_toast("Opening browser for SoundCloud / Google sign-in...", false);
+
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        self.rt.spawn(async move {
+            let res = client
+                .run_oauth_pkce_login(&oauth_cid, oauth_secret.as_deref(), &redirect_uri, cancel_rx)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(AppMessage::OAuthLoginFinished(res));
+        });
+    }
+
+    fn cancel_oauth_login(&mut self) {
+        if let Some(tx) = self.oauth_cancel_tx.take() {
+            let _ = tx.send(());
+        }
+        self.oauth_in_progress = false;
+        self.show_toast("Sign-in cancelled", false);
+    }
+
+    fn sign_out(&mut self) {
+        self.oauth_token_input.clear();
+        self.config.oauth_token = None;
+        self.config.auth_mode = AuthMode::None;
+        self.config.oauth_refresh_token = None;
+        self.config.oauth_expires_at = None;
+        let _ = save_config(&self.config);
+        self.likes.clear();
+        self.liked_ids.clear();
+        self.likes_next_href = None;
+        self.playlists_next_href = None;
+        self.stream_tracks = self.discover_tracks.clone();
+
+        let cid = self.config.client_id.clone();
+        let oauth_cid = self.config.oauth_client_id.clone();
+        let oauth_sec = self.config.oauth_client_secret.clone();
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        self.rt.spawn(async move {
+            client
+                .update_credentials(cid, None, AuthMode::None, oauth_cid, oauth_sec, None, None)
+                .await;
+            let _ = tx.send(AppMessage::CredentialsSaved);
+        });
+        self.show_toast("Signed out", false);
     }
 
     fn discover_client_id(&mut self) {
@@ -825,8 +1208,23 @@ impl SoundrustApp {
         if mods.control && key.eq_ignore_ascii_case("k") {
             self.navigate_to(NavTab::Search, None, true);
             self.active_input = ActiveInput::Search;
+            self.input_select_all = false;
             self.focus_handle.focus(window, cx);
             cx.notify();
+            return;
+        }
+
+        if mods.control && key.eq_ignore_ascii_case("a") && self.active_input != ActiveInput::None {
+            self.input_select_all = true;
+            cx.notify();
+            return;
+        }
+
+        if mods.control && key.eq_ignore_ascii_case("c") && self.active_input != ActiveInput::None {
+            let text = self.active_input_mut().clone();
+            if !text.is_empty() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
             return;
         }
 
@@ -835,6 +1233,10 @@ impl SoundrustApp {
                 && let Some(text) = item.text()
             {
                 let cleaned = text.replace(['\r', '\n'], "");
+                if self.input_select_all {
+                    self.active_input_mut().clear();
+                    self.input_select_all = false;
+                }
                 self.active_input_mut().push_str(&cleaned);
                 cx.notify();
             }
@@ -845,26 +1247,58 @@ impl SoundrustApp {
             match key {
                 "escape" => {
                     self.active_input = ActiveInput::None;
+                    self.input_select_all = false;
                 }
                 "enter" => {
-                    if self.active_input == ActiveInput::Search {
-                        self.run_search();
-                    } else {
-                        self.save_credentials();
+                    self.input_select_all = false;
+                    match self.active_input {
+                        ActiveInput::Search => self.run_search(),
+                        ActiveInput::ClientId | ActiveInput::OAuthToken => self.save_credentials(),
+                        ActiveInput::OAuthClientId
+                        | ActiveInput::OAuthClientSecret
+                        | ActiveInput::OAuthRedirectUri => self.start_oauth_login(),
+                        ActiveInput::None => {}
                     }
                 }
                 "backspace" => {
-                    self.active_input_mut().pop();
+                    if self.input_select_all {
+                        self.active_input_mut().clear();
+                        self.input_select_all = false;
+                    } else if mods.control {
+                        let s = self.active_input_mut();
+                        while s.ends_with(' ') {
+                            s.pop();
+                        }
+                        while let Some(c) = s.chars().last() {
+                            if c == ' ' || c == '/' || c == ':' || c == '-' {
+                                break;
+                            }
+                            s.pop();
+                        }
+                    } else {
+                        self.active_input_mut().pop();
+                    }
                 }
                 "space" => {
+                    if self.input_select_all {
+                        self.active_input_mut().clear();
+                        self.input_select_all = false;
+                    }
                     self.active_input_mut().push(' ');
                 }
                 _ => {
                     if !mods.control && !mods.alt {
-                        if let Some(ch) = &event.keystroke.key_char {
+                        let ch_opt = event
+                            .keystroke
+                            .key_char
+                            .as_deref()
+                            .or_else(|| (key.chars().count() == 1).then_some(key));
+                        if let Some(ch) = ch_opt {
+                            if self.input_select_all {
+                                self.active_input_mut().clear();
+                                self.input_select_all = false;
+                            }
                             self.active_input_mut().push_str(ch);
-                        } else if key.chars().count() == 1 {
-                            self.active_input_mut().push_str(key);
                         }
                     }
                 }
@@ -879,14 +1313,26 @@ impl SoundrustApp {
                 cx.notify();
             }
             "right" => {
-                let target = (self.player.position_sec + 5.0).min(self.player.duration_sec);
-                self.audio.seek_to(target);
-                cx.notify();
+                if let Some(track) = &self.current_track {
+                    let target = (self.player.position_sec + 5.0).min(self.player.duration_sec);
+                    if track.is_demo {
+                        self.player.position_sec = target;
+                    } else {
+                        self.audio.seek_to(target);
+                    }
+                    cx.notify();
+                }
             }
             "left" => {
-                let target = (self.player.position_sec - 5.0).max(0.0);
-                self.audio.seek_to(target);
-                cx.notify();
+                if let Some(track) = &self.current_track {
+                    let target = (self.player.position_sec - 5.0).max(0.0);
+                    if track.is_demo {
+                        self.player.position_sec = target;
+                    } else {
+                        self.audio.seek_to(target);
+                    }
+                    cx.notify();
+                }
             }
             "up" => {
                 self.set_volume(self.player.volume + 0.05);
@@ -899,6 +1345,7 @@ impl SoundrustApp {
             "/" => {
                 self.navigate_to(NavTab::Search, None, true);
                 self.active_input = ActiveInput::Search;
+                self.input_select_all = false;
                 cx.notify();
             }
             "q" | "Q" => {
@@ -920,6 +1367,9 @@ impl SoundrustApp {
             ActiveInput::Search => &mut self.search_query,
             ActiveInput::ClientId => &mut self.client_id_input,
             ActiveInput::OAuthToken => &mut self.oauth_token_input,
+            ActiveInput::OAuthClientId => &mut self.oauth_client_id_input,
+            ActiveInput::OAuthClientSecret => &mut self.oauth_client_secret_input,
+            ActiveInput::OAuthRedirectUri => &mut self.oauth_redirect_uri_input,
             ActiveInput::None => &mut self.search_query,
         }
     }
@@ -983,7 +1433,15 @@ impl SoundrustApp {
             .next()
             .map(|c| c.to_ascii_uppercase().to_string())
             .unwrap_or_else(|| "G".to_string());
-        let account_sub = self.auth.mode_label.clone();
+        let account_sub = if self.auth.authenticated {
+            match self.auth.auth_mode {
+                AuthMode::OfficialOAuth21 => "OAuth 2.1 · Connected".to_string(),
+                AuthMode::ApiV2Token => "api-v2 · Connected".to_string(),
+                AuthMode::None => self.auth.mode_label.clone(),
+            }
+        } else {
+            self.auth.mode_label.clone()
+        };
 
         div()
             .w(px(252.0))
@@ -1828,7 +2286,13 @@ impl SoundrustApp {
                 sorted.sort_by(|a, b| b.playback_count.cmp(&a.playback_count));
                 sorted
             }
-            _ => all_tracks.clone(),
+            _ => {
+                if !self.stream_tracks.is_empty() {
+                    self.stream_tracks.clone()
+                } else {
+                    all_tracks.clone()
+                }
+            }
         };
         let playlists = self.playlists.clone();
         let show_sets = self.discover_tab != DiscoverTab::Charts;
@@ -2198,12 +2662,21 @@ impl SoundrustApp {
                                             div()
                                                 .text_size(px(13.5))
                                                 .text_color(Theme::text_secondary())
-                                                .child(format!(
-                                                    "Curated by {} · {} tracks · {}",
-                                                    pl.user.username,
-                                                    tracks.len(),
-                                                    pl.format_total_duration()
-                                                )),
+                                                .child(if self.loading_playlist_detail {
+                                                    format!(
+                                                        "Curated by {} · Loading full tracklist ({}/{})...",
+                                                        pl.user.username,
+                                                        tracks.len(),
+                                                        pl.track_count
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "Curated by {} · {} tracks · {}",
+                                                        pl.user.username,
+                                                        pl.track_count.max(tracks.len()),
+                                                        pl.format_total_duration()
+                                                    )
+                                                }),
                                         )
                                         .child(
                                             div()
@@ -2256,7 +2729,14 @@ impl SoundrustApp {
                                                                 this.shuffle = true;
                                                                 let mut shuffled =
                                                                     tracks_for_shuffle.clone();
-                                                                shuffled.reverse();
+                                                                let mut seed = uuid::Uuid::new_v4().as_u128() as u64;
+                                                                for i in (1..shuffled.len()).rev() {
+                                                                    seed = seed
+                                                                        .wrapping_mul(6364136223846793005)
+                                                                        .wrapping_add(1442695040888963407);
+                                                                    let j = (seed as usize) % (i + 1);
+                                                                    shuffled.swap(i, j);
+                                                                }
                                                                 this.play_track_from_list(
                                                                     shuffled, 0,
                                                                 );
@@ -2278,6 +2758,8 @@ impl SoundrustApp {
 
         let playlists = self.playlists.clone();
         let authed = self.auth.authenticated;
+        let has_more_pl = self.playlists_next_href.is_some();
+        let loading_more_pl = self.loading_more_playlists;
 
         div()
             .flex()
@@ -2308,25 +2790,65 @@ impl SoundrustApp {
                                     .child("Your SoundCloud sets and saved collections ready for instant playback."),
                             ),
                     )
-                    .when(authed, |el| {
-                        el.child(
-                            obsidian_btn("refresh-pl", "↻ Refresh").on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.refresh_playlists();
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .when(authed, |el| {
+                                el.child(
+                                    obsidian_btn("refresh-pl", "↻ Refresh").on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.refresh_playlists();
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                            })
+                            .when(!authed, |el| {
+                                el.child(
+                                    primary_cta_btn("pl-signin-btn", "Sign in").on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.navigate_to(NavTab::Settings, None, true);
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                            }),
+                    ),
             )
-            .child(if playlists.is_empty() {
+            .child(if self.loading_playlists && playlists.is_empty() {
+                self.render_empty_card("Loading playlists...", "Syncing your SoundCloud library.")
+                    .into_any_element()
+            } else if playlists.is_empty() {
                 self.render_empty_card(
                     "No playlists loaded",
-                    "Add your SoundCloud OAuth token in Settings to sync playlists.",
+                    "Sign in via Official OAuth 2.1 (SoundCloud / Google / Apple) or paste an OAuth token in Settings.",
                 )
                 .into_any_element()
             } else {
                 self.render_playlist_grid(&playlists, cx).into_any_element()
+            })
+            .when(has_more_pl, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            obsidian_btn(
+                                "load-more-pl",
+                                if loading_more_pl {
+                                    "Loading..."
+                                } else {
+                                    "Load more playlists"
+                                },
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.load_more_playlists();
+                                cx.notify();
+                            })),
+                        ),
+                )
             })
             .into_any_element()
     }
@@ -2523,6 +3045,8 @@ impl SoundrustApp {
         let likes = self.likes.clone();
         let authed = self.auth.authenticated;
         let loading = self.loading_likes;
+        let has_more_likes = self.likes_next_href.is_some();
+        let loading_more_likes = self.loading_more_likes;
         let likes_for_play = likes.clone();
 
         div()
@@ -2567,6 +3091,14 @@ impl SoundrustApp {
                                     }),
                                 ))
                             })
+                            .when(!authed, |el| {
+                                el.child(primary_cta_btn("likes-signin-btn", "Sign in").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.navigate_to(NavTab::Settings, None, true);
+                                        cx.notify();
+                                    }),
+                                ))
+                            })
                             .when(!likes.is_empty(), |el| {
                                 el.child(primary_cta_btn("play-likes", "▶  Play likes").on_click(
                                     cx.listener(move |this, _, _, cx| {
@@ -2590,13 +3122,34 @@ impl SoundrustApp {
                     if authed {
                         "Tracks you like on SoundCloud will appear here."
                     } else {
-                        "Tap the heart icon on any track for this session, or add an OAuth token in Settings to load your SoundCloud likes."
+                        "Sign in via Official OAuth 2.1 (SoundCloud / Google / Apple) or paste an OAuth token in Settings."
                     },
                 )
                 .into_any_element()
             } else {
                 self.render_stream_rows("likes", &likes, cx)
                     .into_any_element()
+            })
+            .when(has_more_likes, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            obsidian_btn(
+                                "load-more-likes",
+                                if loading_more_likes {
+                                    "Loading..."
+                                } else {
+                                    "Load more likes"
+                                },
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.load_more_likes();
+                                cx.notify();
+                            })),
+                        ),
+                )
             })
     }
 
@@ -2806,6 +3359,9 @@ impl SoundrustApp {
         let rim = self.effective_rim_accent();
         let cid_focused = self.active_input == ActiveInput::ClientId;
         let tok_focused = self.active_input == ActiveInput::OAuthToken;
+        let ocid_focused = self.active_input == ActiveInput::OAuthClientId;
+        let osec_focused = self.active_input == ActiveInput::OAuthClientSecret;
+        let ored_focused = self.active_input == ActiveInput::OAuthRedirectUri;
 
         let cid_display = if self.client_id_input.is_empty() {
             "Auto-discovered from SoundCloud web assets".to_string()
@@ -2830,6 +3386,49 @@ impl SoundrustApp {
             }
         };
 
+        let ocid_display = if self.oauth_client_id_input.is_empty() {
+            "From soundcloud.com/you/apps".to_string()
+        } else if ocid_focused {
+            format!("{}|", self.oauth_client_id_input)
+        } else {
+            self.oauth_client_id_input.clone()
+        };
+
+        let osec_display = if self.oauth_client_secret_input.is_empty() {
+            "App client_secret (if required by your app)".to_string()
+        } else {
+            let value = if self.show_token {
+                self.oauth_client_secret_input.clone()
+            } else {
+                "•".repeat(self.oauth_client_secret_input.chars().count().min(36))
+            };
+            if osec_focused {
+                format!("{value}|")
+            } else {
+                value
+            }
+        };
+
+        let ored_display = if self.oauth_redirect_uri_input.is_empty() {
+            "http://127.0.0.1:42069/callback".to_string()
+        } else if ored_focused {
+            format!("{}|", self.oauth_redirect_uri_input)
+        } else {
+            self.oauth_redirect_uri_input.clone()
+        };
+
+        let auth_badge = if self.auth.authenticated {
+            format!(
+                "{} · {}",
+                self.auth.username.as_deref().unwrap_or("Account"),
+                self.auth.mode_label
+            )
+        } else {
+            self.auth.mode_label.clone()
+        };
+        let authed = self.auth.authenticated;
+        let oauth_busy = self.oauth_in_progress;
+
         let cfg_path = config_path()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "Not available".to_string());
@@ -2852,20 +3451,281 @@ impl SoundrustApp {
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(4.0))
+                    .items_end()
+                    .justify_between()
+                    .gap(px(16.0))
                     .child(
                         div()
-                            .text_size(px(30.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(Theme::text_primary())
-                            .child("Settings"),
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(30.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(Theme::text_primary())
+                                    .child("Settings"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .text_color(Theme::text_secondary())
+                                    .child("Sign in via official SoundCloud OAuth 2.1 (supports Google, Apple, and email) or paste an api-v2 session token."),
+                            ),
                     )
                     .child(
                         div()
-                            .text_size(px(14.0))
-                            .text_color(Theme::text_secondary())
-                            .child("Configure SoundCloud API credentials, mpv audio engine, and obsidian surface optics."),
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .h(px(32.0))
+                                    .px(px(12.0))
+                                    .rounded_full()
+                                    .bg(Theme::bg_well())
+                                    .border_1()
+                                    .border_color(if authed {
+                                        Theme::success()
+                                    } else {
+                                        Theme::hairline_strong()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if authed {
+                                        Theme::success()
+                                    } else {
+                                        Theme::text_secondary()
+                                    })
+                                    .child(auth_badge),
+                            )
+                            .when(authed, |el| {
+                                el.child(obsidian_btn("sign-out-btn", "Sign out").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.sign_out();
+                                        cx.notify();
+                                    }),
+                                ))
+                            }),
+                    ),
+            )
+            .child(
+                obsidian_slab()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(specular_meniscus(rim, 18.0))
+                    .child(
+                        div()
+                            .p(px(22.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(14.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(18.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(Theme::text_primary())
+                                                    .child("Official OAuth 2.1 (SoundCloud / Google / Apple)"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .text_color(Theme::text_muted())
+                                                    .child("Opens secure.soundcloud.com in your system browser with PKCE, so Google, Apple, and SoundCloud sign-in work natively."),
+                                            ),
+                                    )
+                                    .child(
+                                        obsidian_btn("open-sc-apps", "Register app ↗").on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Err(err) = oauth::open_in_browser(SOUNDCLOUD_APPS_URL) {
+                                                    this.show_toast(err.to_string(), true);
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(14.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(Theme::text_secondary())
+                                                    .child("OAuth Client ID"),
+                                            )
+                                            .child(
+                                                obsidian_well()
+                                                    .id("input-oauth-client-id")
+                                                    .h(px(40.0))
+                                                    .px(px(14.0))
+                                                    .rounded(px(10.0))
+                                                    .border_color(if ocid_focused {
+                                                        Theme::sc_orange()
+                                                    } else {
+                                                        Theme::hairline()
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .cursor_text()
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.active_input = ActiveInput::OAuthClientId;
+                                                        this.input_select_all = false;
+                                                        this.focus_handle.focus(window, cx);
+                                                        cx.notify();
+                                                    }))
+                                                    .text_size(px(12.5))
+                                                    .text_color(if self.oauth_client_id_input.is_empty() {
+                                                        Theme::text_muted()
+                                                    } else {
+                                                        Theme::text_primary()
+                                                    })
+                                                    .truncate()
+                                                    .child(ocid_display),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(Theme::text_secondary())
+                                                    .child("OAuth Client Secret"),
+                                            )
+                                            .child(
+                                                obsidian_well()
+                                                    .id("input-oauth-client-secret")
+                                                    .h(px(40.0))
+                                                    .px(px(14.0))
+                                                    .rounded(px(10.0))
+                                                    .border_color(if osec_focused {
+                                                        Theme::sc_orange()
+                                                    } else {
+                                                        Theme::hairline()
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .cursor_text()
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.active_input = ActiveInput::OAuthClientSecret;
+                                                        this.input_select_all = false;
+                                                        this.focus_handle.focus(window, cx);
+                                                        cx.notify();
+                                                    }))
+                                                    .text_size(px(12.5))
+                                                    .text_color(if self.oauth_client_secret_input.is_empty() {
+                                                        Theme::text_muted()
+                                                    } else {
+                                                        Theme::text_primary()
+                                                    })
+                                                    .truncate()
+                                                    .child(osec_display),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_end()
+                                    .gap(px(14.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(Theme::text_secondary())
+                                                    .child("Callback Redirect URI (add this exact URL in your SoundCloud app)"),
+                                            )
+                                            .child(
+                                                obsidian_well()
+                                                    .id("input-oauth-redirect")
+                                                    .h(px(40.0))
+                                                    .px(px(14.0))
+                                                    .rounded(px(10.0))
+                                                    .border_color(if ored_focused {
+                                                        Theme::sc_orange()
+                                                    } else {
+                                                        Theme::hairline()
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .cursor_text()
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.active_input = ActiveInput::OAuthRedirectUri;
+                                                        this.input_select_all = false;
+                                                        this.focus_handle.focus(window, cx);
+                                                        cx.notify();
+                                                    }))
+                                                    .text_size(px(12.5))
+                                                    .text_color(if self.oauth_redirect_uri_input.is_empty() {
+                                                        Theme::text_muted()
+                                                    } else {
+                                                        Theme::text_primary()
+                                                    })
+                                                    .truncate()
+                                                    .child(ored_display),
+                                            ),
+                                    )
+                                    .when(oauth_busy, |el| {
+                                        el.child(
+                                            obsidian_btn("cancel-oauth-btn", "Cancel").on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.cancel_oauth_login();
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                        )
+                                    })
+                                    .child(
+                                        primary_cta_btn(
+                                            "oauth-signin-btn",
+                                            if oauth_busy {
+                                                "Waiting for browser..."
+                                            } else {
+                                                "Sign in with SoundCloud / Google"
+                                            },
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.start_oauth_login();
+                                            cx.notify();
+                                        })),
+                                    ),
+                            ),
                     ),
             )
             .child(
@@ -2888,10 +3748,28 @@ impl SoundrustApp {
                                     .gap(px(16.0))
                                     .child(
                                         div()
-                                            .text_size(px(18.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(Theme::text_primary())
-                                            .child("SoundCloud connection"),
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(10.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(18.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(Theme::text_primary())
+                                                    .child("Session token (api-v2)"),
+                                            )
+                                            .child(
+                                                obsidian_btn("open-sc-signin", "Open sign-in ↗")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        if let Err(err) =
+                                                            oauth::open_in_browser(SOUNDCLOUD_SIGNIN_URL)
+                                                        {
+                                                            this.show_toast(err.to_string(), true);
+                                                        }
+                                                        cx.notify();
+                                                    })),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -2921,6 +3799,7 @@ impl SoundrustApp {
                                                     .cursor_text()
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         this.active_input = ActiveInput::ClientId;
+                                                        this.input_select_all = false;
                                                         this.focus_handle.focus(window, cx);
                                                         cx.notify();
                                                     }))
@@ -2987,6 +3866,7 @@ impl SoundrustApp {
                                                     .cursor_text()
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         this.active_input = ActiveInput::OAuthToken;
+                                                        this.input_select_all = false;
                                                         this.focus_handle.focus(window, cx);
                                                         cx.notify();
                                                     }))
@@ -3215,13 +4095,13 @@ impl SoundrustApp {
                                 div()
                                     .text_size(px(13.0))
                                     .text_color(Theme::text_secondary())
-                                    .child("2. Guest charts and search work automatically once client_id is discovered."),
+                                    .child("2. Official OAuth 2.1: register an app at soundcloud.com/you/apps, add the callback URI, and click Sign in to authenticate with SoundCloud, Google, or Apple in your browser."),
                             )
                             .child(
                                 div()
                                     .text_size(px(13.0))
                                     .text_color(Theme::text_secondary())
-                                    .child("3. Copy the oauth_token cookie from soundcloud.com in browser DevTools to sync Likes and Playlists."),
+                                    .child("3. No developer app? Click Open sign-in, copy the oauth_token cookie from soundcloud.com DevTools, and save it under Session token (api-v2)."),
                             ),
                     ),
             )
@@ -4011,11 +4891,6 @@ impl SoundrustApp {
                 ),
         )
     }
-}
-
-async fn fetch_waveform_static(url: &str, seed: u64, bars: usize) -> WaveformData {
-    let client = SoundCloudClient::new(None, None);
-    client.fetch_waveform(url, seed, bars).await
 }
 
 impl Render for SoundrustApp {

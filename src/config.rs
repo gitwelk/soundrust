@@ -25,6 +25,11 @@ pub fn save_config(config: &AppConfig) -> Result<()> {
         fs::create_dir_all(parent)?;
     }
     let content = serde_json::to_string_pretty(config)?;
-    fs::write(path, content)?;
+    fs::write(&path, content)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
     Ok(())
 }

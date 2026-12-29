@@ -37,9 +37,10 @@ cargo run --release
 
 ## Connecting SoundCloud
 
-1. **Guest mode (charts & search)**: Works automatically once Soundrust reaches `soundcloud.com` and extracts a `client_id` (you can also trigger **Auto-discover Client ID** in **Settings**).
-2. **Account mode (Likes & Playlists)**: Open `soundcloud.com` in your browser DevTools → Application/Storage → Cookies, copy the `oauth_token` value, and paste it in **Settings → OAuth Token** (`Ctrl+V`). Press **Save & Connect**.
+1. **Guest mode (charts & search)**: Works automatically once Soundrust reaches `soundcloud.com` and extracts a `client_id` (you can also trigger **Auto-discover client ID** in **Settings**).
+2. **Official OAuth 2.1 (SoundCloud / Google / Apple)**: Register an app at `soundcloud.com/you/apps`, set the callback URI to `http://127.0.0.1:42069/callback` (configurable in **Settings**), enter your **OAuth Client ID** (and **OAuth Client Secret** if required), and click **Sign in with SoundCloud / Google**. Soundrust opens your system browser to `secure.soundcloud.com/authorize` with PKCE, captures the callback locally, and refreshes tokens automatically.
+3. **Session token mode (`api-v2`, no developer app required)**: Click **Open sign-in** in **Settings**, sign in on `soundcloud.com`, copy the `oauth_token` cookie from DevTools → Application/Storage → Cookies, paste it in **Settings → OAuth token** (`Ctrl+V`), and press **Save and connect**.
 
-Configuration is stored in your OS config directory under `soundrust/config.json`:
+Configuration is stored with restricted permissions (`0600` on Unix) in your OS config directory under `soundrust/config.json`:
 - Linux: `~/.config/soundrust/config.json`
 - Windows: `%APPDATA%\soundrust\config.json`
