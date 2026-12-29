@@ -12,6 +12,44 @@ SIZE = 1024
 CENTER = SIZE / 2.0
 
 
+def smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
+    t = np.clip((x - edge0) / (edge1 - edge0), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def value_noise_2d(h: int, w: int, grid_size: int, seed: int) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    grid = rng.random((grid_size + 2, grid_size + 2), dtype=np.float32)
+
+    ys = np.linspace(0.0, grid_size, h, endpoint=False, dtype=np.float32)
+    xs = np.linspace(0.0, grid_size, w, endpoint=False, dtype=np.float32)
+    y0 = np.floor(ys).astype(np.int32)
+    x0 = np.floor(xs).astype(np.int32)
+    fy = ys - y0
+    fx = xs - x0
+
+    u = fy * fy * (3.0 - 2.0 * fy)
+    v = fx * fx * (3.0 - 2.0 * fx)
+
+    g00 = grid[np.ix_(y0, x0)]
+    g01 = grid[np.ix_(y0, x0 + 1)]
+    g10 = grid[np.ix_(y0 + 1, x0)]
+    g11 = grid[np.ix_(y0 + 1, x0 + 1)]
+
+    top = g00 * (1.0 - v[None, :]) + g01 * v[None, :]
+    bot = g10 * (1.0 - v[None, :]) + g11 * v[None, :]
+    return top * (1.0 - u[:, None]) + bot * u[:, None]
+
+
+def fbm_noise(h: int, w: int, octaves: list[tuple[int, float]], seed: int = 42) -> np.ndarray:
+    acc = np.zeros((h, w), dtype=np.float32)
+    total_w = 0.0
+    for idx, (freq, amp) in enumerate(octaves):
+        acc += amp * value_noise_2d(h, w, freq, seed + idx * 131)
+        total_w += amp
+    return acc / total_w
+
+
 def cairo_to_pil(surface: cairo.ImageSurface) -> Image.Image:
     w, h = surface.get_width(), surface.get_height()
     buf = np.frombuffer(surface.get_data(), dtype=np.uint8).reshape((h, w, 4)).copy()
@@ -97,12 +135,26 @@ def render_background(squircle_pts: list[tuple[float, float]]) -> Image.Image:
     trace_polygon(ctx, squircle_pts)
     ctx.clip()
 
-    grad = cairo.LinearGradient(90, 80, 935, 945)
-    grad.add_color_stop_rgb(0.00, 0.96, 0.39, 0.11)
-    grad.add_color_stop_rgb(0.36, 0.80, 0.35, 0.16)
-    grad.add_color_stop_rgb(0.66, 0.42, 0.41, 0.45)
-    grad.add_color_stop_rgb(1.00, 0.25, 0.27, 0.32)
+    grad = cairo.LinearGradient(95, 85, 930, 940)
+    grad.add_color_stop_rgb(0.00, 0.14, 0.06, 0.03)
+    grad.add_color_stop_rgb(0.35, 0.06, 0.04, 0.04)
+    grad.add_color_stop_rgb(0.70, 0.03, 0.03, 0.04)
+    grad.add_color_stop_rgb(1.00, 0.02, 0.02, 0.03)
     ctx.set_source(grad)
+    ctx.paint()
+
+    warm_tl = cairo.RadialGradient(170, 150, 20, 240, 220, 620)
+    warm_tl.add_color_stop_rgba(0.0, 0.92, 0.34, 0.08, 0.34)
+    warm_tl.add_color_stop_rgba(0.45, 0.65, 0.20, 0.05, 0.12)
+    warm_tl.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0)
+    ctx.set_source(warm_tl)
+    ctx.paint()
+
+    core_glow = cairo.RadialGradient(CENTER - 60, CENTER - 40, 10, CENTER, CENTER, 310)
+    core_glow.add_color_stop_rgba(0.0, 0.96, 0.38, 0.10, 0.20)
+    core_glow.add_color_stop_rgba(0.6, 0.55, 0.18, 0.05, 0.06)
+    core_glow.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0)
+    ctx.set_source(core_glow)
     ctx.paint()
 
     return cairo_to_pil(surf)
@@ -111,10 +163,10 @@ def render_background(squircle_pts: list[tuple[float, float]]) -> Image.Image:
 def build_gear_silhouette() -> list[tuple[float, float]]:
     n_teeth = 10
     step = 2.0 * math.pi / n_teeth
-    offset = step * 0.5
+    offset = -math.pi * 0.5
 
-    r_tip = 342.0
-    r_outer = 276.0
+    r_tip = 344.0
+    r_outer = 278.0
     half_base = step * 0.255
     half_tip = step * 0.155
 
@@ -128,28 +180,10 @@ def build_gear_silhouette() -> list[tuple[float, float]]:
     return pts
 
 
-def compute_wave_points() -> list[tuple[float, float]]:
-    pts: list[tuple[float, float]] = []
-    x_min, x_max = 176.0, 848.0
-    n_samples = 280
-    for i in range(n_samples):
-        u = i / (n_samples - 1)
-        x = x_min + u * (x_max - x_min)
-        s = (u - 0.5) * 2.0
-        env = math.exp(-3.4 * s * s)
-        y = CENTER - (
-            122.0 * math.sin(s * 2.15 * math.pi + 0.18)
-            + 34.0 * math.sin(s * 4.30 * math.pi - 0.25)
-        ) * env
-        pts.append((x, y))
-    return pts
-
-
-def render_gear_layer(wave_pts: list[tuple[float, float]]) -> tuple[Image.Image, Image.Image]:
+def render_gear_layer() -> tuple[Image.Image, Image.Image]:
     silhouette = build_gear_silhouette()
-    r_inner = 190.0
+    r_inner = 198.0
 
-    # Cut a clean negative-space channel along the wave path so the wave integrates into the gear.
     mask_surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, SIZE, SIZE)
     mctx = cairo.Context(mask_surf)
     mctx.set_antialias(cairo.ANTIALIAS_BEST)
@@ -162,123 +196,81 @@ def render_gear_layer(wave_pts: list[tuple[float, float]]) -> tuple[Image.Image,
     mctx.arc(CENTER, CENTER, r_inner, 0, 2.0 * math.pi)
     mctx.fill()
 
-    mctx.new_path()
-    mctx.move_to(*wave_pts[0])
-    for pt in wave_pts[1:]:
-        mctx.line_to(*pt)
-    mctx.set_line_width(72.0)
-    mctx.set_line_cap(cairo.LINE_CAP_ROUND)
-    mctx.set_line_join(cairo.LINE_JOIN_ROUND)
-    mctx.stroke()
-
     gear_mask = cairo_to_pil(mask_surf).split()[3]
 
     surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, SIZE, SIZE)
     ctx = cairo.Context(surf)
     ctx.set_antialias(cairo.ANTIALIAS_BEST)
 
-    base_grad = cairo.LinearGradient(190, 180, 840, 850)
-    base_grad.add_color_stop_rgb(0.0, 0.14, 0.15, 0.19)
-    base_grad.add_color_stop_rgb(0.55, 0.11, 0.12, 0.15)
-    base_grad.add_color_stop_rgb(1.0, 0.08, 0.09, 0.12)
+    base_grad = cairo.LinearGradient(180, 170, 845, 855)
+    base_grad.add_color_stop_rgb(0.0, 0.20, 0.19, 0.22)
+    base_grad.add_color_stop_rgb(0.55, 0.14, 0.14, 0.17)
+    base_grad.add_color_stop_rgb(1.0, 0.09, 0.10, 0.13)
     ctx.set_source(base_grad)
     ctx.paint()
 
-    # Subtle obsidian-like sleek diagonal highlight across the matte dark gear.
-    sheen = cairo.LinearGradient(220, 140, 680, 660)
-    sheen.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.08)
-    sheen.add_color_stop_rgba(0.48, 1.0, 1.0, 1.0, 0.02)
+    sheen = cairo.LinearGradient(210, 150, 680, 640)
+    sheen.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.07)
+    sheen.add_color_stop_rgba(0.48, 1.0, 1.0, 1.0, 0.015)
     sheen.add_color_stop_rgba(0.50, 0.0, 0.0, 0.0, 0.0)
     sheen.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0)
     ctx.set_source(sheen)
     ctx.paint()
 
-    # Minimalist two-tone vector rust patina along the upper-left and lower-left oxidized zones.
-    rust_blobs_dark = [
-        (292, 275, 118, 86, -0.52),
-        (225, 370, 74, 52, -0.95),
-        (422, 222, 86, 54, -0.18),
-        (272, 688, 72, 46, 0.62),
-    ]
-    for cx, cy, rx, ry, rot in rust_blobs_dark:
-        ctx.save()
-        ctx.translate(cx, cy)
-        ctx.rotate(rot)
-        ctx.scale(rx, ry)
-        ctx.arc(0, 0, 1.0, 0, 2.0 * math.pi)
-        ctx.restore()
-        ctx.set_source_rgba(0.56, 0.19, 0.06, 0.92)
-        ctx.fill()
+    gear_base = cairo_to_pil(surf)
 
-    rust_blobs_mid = [
-        (276, 260, 82, 54, -0.55),
-        (214, 355, 48, 32, -0.90),
-        (408, 212, 54, 34, -0.20),
-        (258, 678, 44, 28, 0.65),
-        (355, 296, 36, 24, -0.35),
-    ]
-    for cx, cy, rx, ry, rot in rust_blobs_mid:
-        ctx.save()
-        ctx.translate(cx, cy)
-        ctx.rotate(rot)
-        ctx.scale(rx, ry)
-        ctx.arc(0, 0, 1.0, 0, 2.0 * math.pi)
-        ctx.restore()
-        ctx.set_source_rgba(0.76, 0.29, 0.09, 0.90)
-        ctx.fill()
+    # Apply a restrained, flat-matte oxidized rust patina along the upper-left metal edge.
+    arr = np.array(gear_base, dtype=np.float32) / 255.0
+    mask_np = np.array(gear_mask, dtype=np.float32) / 255.0
 
-    rust_accents = [
-        (264, 246, 36, 22, -0.50),
-        (398, 204, 26, 15, -0.15),
-        (206, 348, 20, 13, -0.85),
-        (248, 672, 18, 11, 0.65),
-        (322, 318, 14, 10, -0.30),
-        (465, 242, 12, 9, 0.10),
-    ]
-    for cx, cy, rx, ry, rot in rust_accents:
-        ctx.save()
-        ctx.translate(cx, cy)
-        ctx.rotate(rot)
-        ctx.scale(rx, ry)
-        ctx.arc(0, 0, 1.0, 0, 2.0 * math.pi)
-        ctx.restore()
-        ctx.set_source_rgba(0.89, 0.42, 0.14, 0.85)
-        ctx.fill()
+    yy, xx = np.mgrid[0:SIZE, 0:SIZE].astype(np.float32)
+    dx = (xx - CENTER) / 345.0
+    dy = (yy - CENTER) / 345.0
+    rad = np.sqrt(dx * dx + dy * dy)
 
-    rust_pits = [
-        (294, 284, 9.0),
-        (316, 262, 6.5),
-        (244, 326, 7.5),
-        (382, 232, 6.0),
-        (430, 228, 5.5),
-        (274, 694, 6.0),
-        (228, 378, 5.0),
-    ]
-    for px, py, pr in rust_pits:
-        ctx.arc(px, py, pr, 0, 2.0 * math.pi)
-        ctx.set_source_rgba(0.28, 0.08, 0.03, 0.72)
-        ctx.fill()
+    n_shape = fbm_noise(SIZE, SIZE, [(5, 0.55), (12, 0.30), (26, 0.15)], seed=73)
+    n_grain = fbm_noise(SIZE, SIZE, [(42, 0.50), (96, 0.35), (190, 0.15)], seed=197)
 
-    gear_img = cairo_to_pil(surf)
-    gear_img.putalpha(gear_mask)
+    tl_bias = smoothstep(0.32, -0.68, dx * 0.78 + dy * 0.62)
+    edge_bias = smoothstep(0.68, 0.98, rad) * 0.28 + smoothstep(0.66, 0.58, rad) * 0.16
+    rust_field = 0.50 * n_shape + 0.18 * n_grain + 0.44 * tl_bias + edge_bias
 
-    # Clean 2px inner specular rim around the gear silhouette for crisp definition.
+    # Crisp matte rust patch + delicate stippled transition boundary (no 3D bumpiness).
+    rust_core = smoothstep(0.76, 0.86, rust_field) * mask_np
+    rust_speckle = smoothstep(0.64, 0.75, n_grain) * smoothstep(0.66, 0.79, rust_field) * mask_np
+    rust_alpha = np.clip(rust_core * 0.88 + rust_speckle * 0.42, 0.0, 0.90)
+
+    c_dark_oxide = np.array([0.36, 0.11, 0.04], dtype=np.float32)
+    c_rust = np.array([0.58, 0.20, 0.06], dtype=np.float32)
+    c_warm = np.array([0.74, 0.30, 0.09], dtype=np.float32)
+
+    tone = smoothstep(0.30, 0.75, n_grain * 0.55 + n_shape * 0.45)
+    warm_hi = smoothstep(0.58, 0.88, tl_bias * 0.6 + n_grain * 0.4)
+    rust_rgb = c_dark_oxide[None, None, :] * (1.0 - tone[..., None]) + c_rust[None, None, :] * tone[..., None]
+    rust_rgb = rust_rgb * (1.0 - 0.38 * warm_hi[..., None]) + c_warm[None, None, :] * (0.38 * warm_hi[..., None])
+
+    out_rgb = arr[..., :3] * (1.0 - rust_alpha[..., None]) + rust_rgb * rust_alpha[..., None]
+    out_rgba = np.zeros((SIZE, SIZE, 4), dtype=np.uint8)
+    out_rgba[..., :3] = (np.clip(out_rgb, 0.0, 1.0) * 255.0).astype(np.uint8)
+    out_rgba[..., 3] = (mask_np * 255.0).astype(np.uint8)
+    gear_img = Image.fromarray(out_rgba, mode="RGBA")
+
     rim_surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, SIZE, SIZE)
     rctx = cairo.Context(rim_surf)
     rctx.set_antialias(cairo.ANTIALIAS_BEST)
 
-    rim_grad = cairo.LinearGradient(200, 180, 820, 840)
-    rim_grad.add_color_stop_rgba(0.0, 1.0, 0.78, 0.62, 0.34)
-    rim_grad.add_color_stop_rgba(0.5, 0.90, 0.88, 0.92, 0.14)
-    rim_grad.add_color_stop_rgba(1.0, 0.80, 0.84, 0.92, 0.24)
+    rim_grad = cairo.LinearGradient(200, 180, 825, 845)
+    rim_grad.add_color_stop_rgba(0.0, 1.0, 0.66, 0.40, 0.56)
+    rim_grad.add_color_stop_rgba(0.5, 0.85, 0.85, 0.90, 0.18)
+    rim_grad.add_color_stop_rgba(1.0, 0.72, 0.76, 0.86, 0.30)
     trace_rounded_polygon(rctx, silhouette, radius=13.0)
-    rctx.set_line_width(2.2)
+    rctx.set_line_width(2.4)
     rctx.set_source(rim_grad)
     rctx.stroke()
 
     rctx.arc(CENTER, CENTER, r_inner, 0, 2.0 * math.pi)
-    rctx.set_line_width(2.0)
-    rctx.set_source_rgba(1.0, 1.0, 1.0, 0.14)
+    rctx.set_line_width(2.2)
+    rctx.set_source_rgba(1.0, 0.78, 0.62, 0.22)
     rctx.stroke()
 
     rim_img = cairo_to_pil(rim_surf)
@@ -289,41 +281,58 @@ def render_gear_layer(wave_pts: list[tuple[float, float]]) -> tuple[Image.Image,
     gear_img = Image.alpha_composite(gear_img, rim_img)
 
     shadow = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
-    shadow.paste((10, 10, 14, 255), (0, 12), gear_mask.point(lambda p: int(p * 0.34)))
+    shadow.paste((8, 9, 13, 255), (0, 12), gear_mask.point(lambda p: int(p * 0.30)))
     shadow = shadow.filter(ImageFilter.GaussianBlur(18))
 
     return gear_img, shadow
 
 
-def render_wave_layer(wave_pts: list[tuple[float, float]]) -> Image.Image:
+def draw_pill(ctx: cairo.Context, cx: float, cy: float, width: float, height: float) -> None:
+    r = width * 0.5
+    half_h = max(0.0, height * 0.5 - r)
+    ctx.new_path()
+    ctx.arc(cx, cy - half_h, r, math.pi, 0.0)
+    ctx.arc(cx, cy + half_h, r, 0.0, math.pi)
+    ctx.close_path()
+
+
+def render_soundwave_bars() -> Image.Image:
     surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, SIZE, SIZE)
     ctx = cairo.Context(surf)
     ctx.set_antialias(cairo.ANTIALIAS_BEST)
 
-    ctx.new_path()
-    ctx.move_to(*wave_pts[0])
-    for pt in wave_pts[1:]:
-        ctx.line_to(*pt)
+    bar_heights = [0.28, 0.56, 0.88, 1.00, 0.72, 0.48, 0.26]
+    n = len(bar_heights)
+    bar_w = 24.0
+    spacing = 42.0
+    total_w = (n - 1) * spacing
+    start_x = CENTER - total_w * 0.5
+    max_h = 236.0
 
-    wave_grad = cairo.LinearGradient(176, CENTER, 848, CENTER)
-    wave_grad.add_color_stop_rgb(0.0, 1.00, 0.96, 0.93)
-    wave_grad.add_color_stop_rgb(0.5, 0.98, 0.98, 0.99)
-    wave_grad.add_color_stop_rgb(1.0, 0.90, 0.92, 0.96)
+    for i, h_frac in enumerate(bar_heights):
+        cx = start_x + i * spacing
+        h = max(bar_w, h_frac * max_h)
+        draw_pill(ctx, cx, CENTER, bar_w, h)
 
-    ctx.set_line_width(34.0)
-    ctx.set_line_cap(cairo.LINE_CAP_ROUND)
-    ctx.set_line_join(cairo.LINE_JOIN_ROUND)
-    ctx.set_source(wave_grad)
-    ctx.stroke()
+        t = i / (n - 1)
+        g = cairo.LinearGradient(cx, CENTER - h * 0.5, cx, CENTER + h * 0.5)
+        if t <= 0.55:
+            g.add_color_stop_rgb(0.0, 1.00, 0.99, 0.97)
+            g.add_color_stop_rgb(1.0, 0.97, 0.94, 0.91)
+        else:
+            g.add_color_stop_rgb(0.0, 0.93, 0.95, 0.98)
+            g.add_color_stop_rgb(1.0, 0.83, 0.86, 0.91)
+        ctx.set_source(g)
+        ctx.fill()
 
-    wave_img = cairo_to_pil(surf)
+    bars_img = cairo_to_pil(surf)
+    bars_alpha = bars_img.split()[3]
 
-    wave_alpha = wave_img.split()[3]
     sh = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
-    sh.paste((12, 10, 14, 255), (0, 10), wave_alpha.point(lambda p: int(p * 0.28)))
-    sh = sh.filter(ImageFilter.GaussianBlur(14))
+    sh.paste((10, 10, 14, 255), (0, 8), bars_alpha.point(lambda p: int(p * 0.24)))
+    sh = sh.filter(ImageFilter.GaussianBlur(12))
 
-    return Image.alpha_composite(sh, wave_img)
+    return Image.alpha_composite(sh, bars_img)
 
 
 def render_frame(squircle_pts: list[tuple[float, float]]) -> Image.Image:
@@ -331,10 +340,10 @@ def render_frame(squircle_pts: list[tuple[float, float]]) -> Image.Image:
     ctx = cairo.Context(surf)
     ctx.set_antialias(cairo.ANTIALIAS_BEST)
 
-    border_grad = cairo.LinearGradient(90, 80, 935, 945)
-    border_grad.add_color_stop_rgba(0.0, 1.0, 0.86, 0.74, 0.42)
-    border_grad.add_color_stop_rgba(0.5, 1.0, 1.0, 1.0, 0.14)
-    border_grad.add_color_stop_rgba(1.0, 0.82, 0.86, 0.94, 0.26)
+    border_grad = cairo.LinearGradient(95, 85, 930, 940)
+    border_grad.add_color_stop_rgba(0.0, 1.0, 0.52, 0.22, 0.42)
+    border_grad.add_color_stop_rgba(0.45, 0.85, 0.44, 0.24, 0.14)
+    border_grad.add_color_stop_rgba(1.0, 0.62, 0.66, 0.74, 0.20)
     trace_polygon(ctx, squircle_pts)
     ctx.set_line_width(3.0)
     ctx.set_source(border_grad)
@@ -346,18 +355,17 @@ def render_frame(squircle_pts: list[tuple[float, float]]) -> Image.Image:
 def build_icon() -> Image.Image:
     squircle_pts = squircle_points(CENTER, CENTER, half_size=448.0, power=4.6)
     sq_mask = make_squircle_mask(half_size=448.0, power=4.6)
-    wave_pts = compute_wave_points()
 
     canvas = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
 
     outer_sh = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
-    outer_sh.paste((0, 0, 0, 255), (0, 10), sq_mask.point(lambda p: int(p * 0.30)))
+    outer_sh.paste((0, 0, 0, 255), (0, 10), sq_mask.point(lambda p: int(p * 0.28)))
     outer_sh = outer_sh.filter(ImageFilter.GaussianBlur(18))
     canvas = Image.alpha_composite(canvas, outer_sh)
 
     bg = render_background(squircle_pts)
-    gear_img, gear_shadow = render_gear_layer(wave_pts)
-    wave_img = render_wave_layer(wave_pts)
+    gear_img, gear_shadow = render_gear_layer()
+    wave_img = render_soundwave_bars()
     frame = render_frame(squircle_pts)
 
     inner = bg
