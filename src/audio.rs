@@ -32,14 +32,17 @@ pub struct AudioEngine {
 }
 
 pub fn check_mpv_installed() -> bool {
-    std::process::Command::new("mpv")
-        .arg("--version")
+    let mut cmd = std::process::Command::new("mpv");
+    cmd.arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.status().map(|s| s.success()).unwrap_or(false)
 }
 
 pub fn build_mpv_eq_filter(config: &EqualizerConfig) -> String {
@@ -156,6 +159,10 @@ impl MpvSession {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(0x0800_0000);
+        }
 
         let child = cmd
             .spawn()

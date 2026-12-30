@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod artwork;
 mod audio;
 mod browser_session;
@@ -20,7 +22,7 @@ use ui::SoundrustApp;
 
 const APP_ID: &str = "soundrust";
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 const WINDOW_ICON_BYTES: &[u8] = include_bytes!("../assets/icons/soundrust-icon-128.png");
 
 struct PersistentApp(Entity<SoundrustApp>);
@@ -28,12 +30,12 @@ struct PersistentApp(Entity<SoundrustApp>);
 impl Global for PersistentApp {}
 
 fn load_window_icon() -> Option<Arc<image::RgbaImage>> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
         let decoded = image::load_from_memory(WINDOW_ICON_BYTES).ok()?;
         Some(Arc::new(decoded.to_rgba8()))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         None
     }

@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 const LRCLIB_BASE: &str = "https://lrclib.net/api";
-const LYRICS_UA: &str = "Soundrust/0.1 (https://github.com/soundrust)";
+const LYRICS_UA: &str = "Soundrust/0.1 (https://github.com/gitwelk/soundrust)";
 
 fn shared_http() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();

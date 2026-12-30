@@ -2676,6 +2676,11 @@ impl SoundrustApp {
                         && self.player.error.as_deref() != Some(err.as_str())
                     {
                         self.show_toast(err.clone(), true);
+                    } else if !snap.mpv_available && self.player.mpv_available {
+                        self.show_toast(
+                            "mpv is not installed — audio playback requires mpv on PATH.",
+                            true,
+                        );
                     }
                     let prev_status = self.player.status;
                     let now = std::time::Instant::now();

@@ -66,7 +66,26 @@ pub fn clean_oauth_token(raw: &str) -> Option<String> {
     Some(s.to_string())
 }
 
+fn check_python3_available() -> bool {
+    let mut cmd = Command::new("python3");
+    cmd.arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.status().map(|s| s.success()).unwrap_or(false)
+}
+
 pub fn import_from_browsers() -> Result<ImportedSession> {
+    if !check_python3_available() {
+        return Err(anyhow!(
+            "Browser import requires python3 on PATH. Install Python 3 or copy oauth_token from DevTools and click 'Paste & connect'."
+        ));
+    }
+
     let mut checked = Vec::new();
     let mut sc_seen_without_token = false;
     let mut firefox_profiles = firefox_profile_dirs();
