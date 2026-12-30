@@ -5,8 +5,9 @@ use crate::config::{config_path, load_config, save_config};
 use crate::models::{
     AppConfig, ArtistTab, AuthMode, AuthStatus, CHART_GENRES, ChartKind, Comment, CommentSort,
     LibrarySnapshot, LikesTab, NavRoute, NavTab, PagedResult, PlaybackStatus, PlayerSnapshot,
-    Playlist, RepeatMode, ResolvedResource, SearchTab, Track, UserProfile, UserSummary,
-    WaveformData, format_seconds,
+    Playlist, RecentSearchItem, RepeatMode, ResolvedResource, SearchTab, Track, UserProfile,
+    UserSummary, WaveformData, compact_playlist_for_recent, format_seconds, push_recent_query,
+    push_recent_search_item,
 };
 use crate::oauth::{self, OAuthTokenSet, SOUNDCLOUD_APPS_URL, SOUNDCLOUD_SIGNIN_URL};
 use crate::soundcloud::{SoundCloudClient, fetch_waveform, looks_like_soundcloud_url};
@@ -219,7 +220,7 @@ pub struct SoundrustApp {
     msg_tx: flume::Sender<AppMessage>,
 
     pub(crate) focus_handle: FocusHandle,
-    active_tab: NavTab,
+    pub(crate) active_tab: NavTab,
     discover_tab: DiscoverTab,
     likes_tab: LikesTab,
     search_tab: SearchTab,
@@ -657,6 +658,25 @@ impl SoundrustApp {
         self.track_related.clear();
         self.refresh_track_extras(tid);
         self.navigate_route(NavRoute::Track(tid), true);
+    }
+
+    fn open_playlist(&mut self, pl: Playlist) {
+        let pl_id = pl.id;
+        let needs_full_fetch = pl.tracks.is_empty() && pl.track_ids.is_empty();
+        let needs_hydration = pl.needs_hydration;
+        self.active_tab = NavTab::Playlists;
+        self.selected_playlist = Some(pl.clone());
+        if needs_full_fetch {
+            self.fetch_playlist_detail(pl_id);
+        } else if needs_hydration {
+            self.hydrate_playlist(pl);
+        }
+        let route = NavRoute::PlaylistDetail(pl_id);
+        self.nav_history.truncate(self.nav_history_idx + 1);
+        if self.nav_history.last() != Some(&route) {
+            self.nav_history.push(route);
+            self.nav_history_idx = self.nav_history.len() - 1;
+        }
     }
 
     fn navigate_back(&mut self) {
@@ -1546,19 +1566,18 @@ impl SoundrustApp {
                 self.loading_search = false;
                 match res {
                     Ok(ResolvedResource::Track(track)) => {
+                        self.record_recent_track(&track);
                         self.open_track_page(track);
                     }
                     Ok(ResolvedResource::Playlist(pl)) => {
+                        self.record_recent_playlist(&pl);
                         if let Some(url) = pl.display_artwork() {
                             self.request_artwork_url(url);
                         }
-                        self.selected_playlist = Some(pl.clone());
-                        if pl.needs_hydration {
-                            self.hydrate_playlist(pl.clone());
-                        }
-                        self.navigate_route(NavRoute::PlaylistDetail(pl.id), true);
+                        self.open_playlist(pl);
                     }
                     Ok(ResolvedResource::User(profile)) => {
+                        self.record_recent_artist(&profile.to_summary());
                         if let Some(url) = profile.display_avatar() {
                             self.request_artwork_url(url);
                         }
@@ -2257,6 +2276,43 @@ impl SoundrustApp {
         self.history_tracks.truncate(50);
     }
 
+    fn record_recent_search_item(&mut self, item: RecentSearchItem) {
+        push_recent_search_item(&mut self.config.recent_search_items, item);
+        let _ = save_config(&self.config);
+    }
+
+    pub(crate) fn record_recent_artist(&mut self, user: &UserSummary) {
+        if user.id == 0 {
+            return;
+        }
+        self.record_recent_search_item(RecentSearchItem::Artist { user: user.clone() });
+    }
+
+    pub(crate) fn record_recent_playlist(&mut self, playlist: &Playlist) {
+        if playlist.id == 0 {
+            return;
+        }
+        self.record_recent_search_item(RecentSearchItem::Playlist {
+            playlist: compact_playlist_for_recent(playlist),
+        });
+    }
+
+    pub(crate) fn record_recent_track(&mut self, track: &Track) {
+        if track.id == 0 {
+            return;
+        }
+        self.record_recent_search_item(RecentSearchItem::Track {
+            track: track.clone(),
+        });
+    }
+
+    fn clear_search_history(&mut self) {
+        self.config.recent_searches.clear();
+        self.config.recent_search_items.clear();
+        let _ = save_config(&self.config);
+        self.show_toast("Search history cleared", false);
+    }
+
     pub(crate) fn play_track_from_list(&mut self, list: Vec<Track>, index: usize) {
         if index >= list.len() {
             return;
@@ -2348,6 +2404,9 @@ impl SoundrustApp {
         let weak = cx.entity().downgrade();
         Rc::new(move |ratio, _window, cx| {
             let _ = weak.update(cx, |this, cx| {
+                if this.active_tab == NavTab::Search {
+                    this.record_recent_track(&track);
+                }
                 this.seek_track(track.clone(), list.clone(), index, ratio);
                 cx.notify();
             });
@@ -2728,9 +2787,7 @@ impl SoundrustApp {
             return;
         }
 
-        self.config.recent_searches.retain(|q| q != &query);
-        self.config.recent_searches.insert(0, query.clone());
-        self.config.recent_searches.truncate(8);
+        push_recent_query(&mut self.config.recent_searches, query.clone());
         let _ = save_config(&self.config);
 
         self.search_tracks.clear();
@@ -4322,6 +4379,7 @@ impl SoundrustApp {
                     pl.track_count.max(pl.tracks.len())
                 );
                 let pl_clone = pl.clone();
+                let pl_artist = pl.user.clone();
 
                 obsidian_slab()
                     .id(SharedString::from(format!("pl-card-{pl_id}")))
@@ -4333,11 +4391,10 @@ impl SoundrustApp {
                     .cursor_pointer()
                     .hover(|s| s.border_color(Theme::hairline_prism()))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.selected_playlist = Some(pl_clone.clone());
-                        if pl_clone.needs_hydration {
-                            this.hydrate_playlist(pl_clone.clone());
+                        if this.active_tab == NavTab::Search {
+                            this.record_recent_playlist(&pl_clone);
                         }
-                        this.navigate_route(NavRoute::PlaylistDetail(pl_id), true);
+                        this.open_playlist(pl_clone.clone());
                         cx.notify();
                     }))
                     .child(cover_art(art, pl_id, 170.0, 12.0))
@@ -4363,6 +4420,9 @@ impl SoundrustApp {
                                     .hover(|s| s.text_color(Theme::sc_orange_bright()))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if artist_id != 0 {
+                                            if this.active_tab == NavTab::Search {
+                                                this.record_recent_artist(&pl_artist);
+                                            }
                                             this.open_artist(artist_id);
                                             cx.stop_propagation();
                                             cx.notify();
@@ -4409,6 +4469,7 @@ impl SoundrustApp {
                 let seek_cb = self.seek_callback(cx, track.clone(), full_list.clone(), idx);
                 let list_clone = full_list.clone();
                 let track_open = track.clone();
+                let track_artist = track.user.clone();
                 let track_like = track.clone();
                 let track_repost = track.clone();
                 let track_add_pl = track.clone();
@@ -4453,6 +4514,9 @@ impl SoundrustApp {
                                     )))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.active_tab == NavTab::Search {
+                                            this.record_recent_track(&list_clone[idx]);
+                                        }
                                         if current_id == Some(list_clone[idx].id) {
                                             this.toggle_play_pause();
                                         } else {
@@ -4496,6 +4560,9 @@ impl SoundrustApp {
                                             .cursor_pointer()
                                             .hover(|s| s.text_color(Theme::sc_orange_bright()))
                                             .on_click(cx.listener(move |this, _, _, cx| {
+                                                if this.active_tab == NavTab::Search {
+                                                    this.record_recent_track(&track_open);
+                                                }
                                                 this.open_track_page(track_open.clone());
                                                 cx.notify();
                                             }))
@@ -4517,6 +4584,9 @@ impl SoundrustApp {
                                             .hover(|s| s.text_color(Theme::sc_orange_bright()))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if artist_id != 0 {
+                                                    if this.active_tab == NavTab::Search {
+                                                        this.record_recent_artist(&track_artist);
+                                                    }
                                                     this.open_artist(artist_id);
                                                     cx.notify();
                                                 }
@@ -6181,6 +6251,7 @@ impl SoundrustApp {
     fn render_search(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let search_focused = self.active_input == ActiveInput::Search;
         let query_empty = self.search_query.is_empty();
+        let show_recent = self.search_query.trim().is_empty();
         let display_query = if query_empty {
             "Search tracks, artists, playlists, or paste a SoundCloud URL...".to_string()
         } else if search_focused {
@@ -6189,18 +6260,39 @@ impl SoundrustApp {
             self.search_query.clone()
         };
         let recent = self.config.recent_searches.clone();
+        let recent_items = self.config.recent_search_items.clone();
+        let has_any_recent = !recent.is_empty() || !recent_items.is_empty();
+        let mut recent_users = Vec::new();
+        let mut recent_tracks = Vec::new();
+        let mut recent_playlists = Vec::new();
+        let mut recent_albums = Vec::new();
+        if show_recent {
+            for item in &recent_items {
+                match item {
+                    RecentSearchItem::Artist { user } => recent_users.push(user.clone()),
+                    RecentSearchItem::Track { track } => recent_tracks.push(track.clone()),
+                    RecentSearchItem::Playlist { playlist } if playlist.is_album => {
+                        recent_albums.push(playlist.clone());
+                    }
+                    RecentSearchItem::Playlist { playlist } => {
+                        recent_playlists.push(playlist.clone());
+                    }
+                }
+            }
+        }
         let tab = self.search_tab;
         let tracks = self.search_tracks.clone();
         let users = self.search_users.clone();
         let playlists = self.search_playlists.clone();
         let albums = self.search_albums.clone();
         let loading = self.loading_search;
-        let has_more = match tab {
-            SearchTab::All | SearchTab::Tracks => self.search_tracks_next.is_some(),
-            SearchTab::Artists => self.search_users_next.is_some(),
-            SearchTab::Playlists => self.search_playlists_next.is_some(),
-            SearchTab::Albums => self.search_albums_next.is_some(),
-        };
+        let has_more = !show_recent
+            && match tab {
+                SearchTab::All | SearchTab::Tracks => self.search_tracks_next.is_some(),
+                SearchTab::Artists => self.search_users_next.is_some(),
+                SearchTab::Playlists => self.search_playlists_next.is_some(),
+                SearchTab::Albums => self.search_albums_next.is_some(),
+            };
         let any_results = !tracks.is_empty()
             || !users.is_empty()
             || !playlists.is_empty()
@@ -6351,22 +6443,53 @@ impl SoundrustApp {
                                 })),
                             ),
                     )
-                    .when(!recent.is_empty(), |el| {
+                    .when(show_recent && has_any_recent, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.0))
+                                .child(
+                                    div()
+                                        .text_size(px(20.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Theme::text_primary())
+                                        .child("Recent searches"),
+                                )
+                                .child(
+                                    obsidian_btn("clear-search-history", "Clear history")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.clear_search_history();
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    })
+                    .when(show_recent && !recent.is_empty(), |el| {
                         el.child(
                             div()
                                 .flex()
                                 .items_center()
                                 .flex_wrap()
-                                .gap(px(12.0))
+                                .gap(px(10.0))
                                 .text_size(px(12.5))
-                                .child(div().text_color(Theme::text_muted()).child("Recent:"))
                                 .children(recent.into_iter().enumerate().map(|(i, q)| {
                                     let q_click = q.clone();
                                     div()
                                         .id(SharedString::from(format!("recent-q-{i}")))
+                                        .px(px(11.0))
+                                        .py(px(5.0))
+                                        .rounded_full()
+                                        .bg(Theme::bg_well())
+                                        .border_1()
+                                        .border_color(Theme::hairline())
                                         .text_color(Theme::text_secondary())
                                         .cursor_pointer()
-                                        .hover(|s| s.text_color(Theme::sc_orange_bright()))
+                                        .hover(|s| {
+                                            s.border_color(Theme::hairline_strong())
+                                                .text_color(Theme::sc_orange_bright())
+                                        })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.search_query = q_click.clone();
                                             this.run_search();
@@ -6377,7 +6500,159 @@ impl SoundrustApp {
                         )
                     }),
             )
-            .child(if loading && !any_results {
+            .child(if show_recent {
+                if !has_any_recent {
+                    self.render_empty_card(
+                        "Search tracks, artists, and sets",
+                        "Type a query or paste any soundcloud.com link and press Enter.",
+                    )
+                    .into_any_element()
+                } else {
+                    match tab {
+                        SearchTab::All => {
+                            if recent_items.is_empty() {
+                                self.render_empty_card(
+                                    "No recent items yet",
+                                    "Open any track, artist, or playlist from search results to keep it here.",
+                                )
+                                .into_any_element()
+                            } else {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(26.0))
+                                    .when(!recent_users.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(12.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(20.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(Theme::text_primary())
+                                                        .child("Artists"),
+                                                )
+                                                .child(self.render_artist_grid(
+                                                    "recent-s-art",
+                                                    &recent_users,
+                                                    cx,
+                                                )),
+                                        )
+                                    })
+                                    .when(!recent_tracks.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(12.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(20.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(Theme::text_primary())
+                                                        .child("Tracks"),
+                                                )
+                                                .child(self.render_stream_rows(
+                                                    "recent-s-tr",
+                                                    &recent_tracks,
+                                                    cx,
+                                                )),
+                                        )
+                                    })
+                                    .when(!recent_playlists.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(12.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(20.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(Theme::text_primary())
+                                                        .child("Playlists"),
+                                                )
+                                                .child(self.render_playlist_grid(
+                                                    &recent_playlists,
+                                                    cx,
+                                                )),
+                                        )
+                                    })
+                                    .when(!recent_albums.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(12.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(20.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(Theme::text_primary())
+                                                        .child("Albums"),
+                                                )
+                                                .child(self.render_playlist_grid(
+                                                    &recent_albums,
+                                                    cx,
+                                                )),
+                                        )
+                                    })
+                                    .into_any_element()
+                            }
+                        }
+                        SearchTab::Tracks => {
+                            if recent_tracks.is_empty() {
+                                self.render_empty_card(
+                                    "No recent tracks",
+                                    "Play or open a track from search results to save it here.",
+                                )
+                                .into_any_element()
+                            } else {
+                                self.render_stream_rows("recent-tr", &recent_tracks, cx)
+                                    .into_any_element()
+                            }
+                        }
+                        SearchTab::Artists => {
+                            if recent_users.is_empty() {
+                                self.render_empty_card(
+                                    "No recent artists",
+                                    "Open an artist from search results to save them here.",
+                                )
+                                .into_any_element()
+                            } else {
+                                self.render_artist_grid("recent-art", &recent_users, cx)
+                                    .into_any_element()
+                            }
+                        }
+                        SearchTab::Playlists => {
+                            if recent_playlists.is_empty() {
+                                self.render_empty_card(
+                                    "No recent playlists",
+                                    "Open a playlist from search results to save it here.",
+                                )
+                                .into_any_element()
+                            } else {
+                                self.render_playlist_grid(&recent_playlists, cx)
+                                    .into_any_element()
+                            }
+                        }
+                        SearchTab::Albums => {
+                            if recent_albums.is_empty() {
+                                self.render_empty_card(
+                                    "No recent albums",
+                                    "Open an album from search results to save it here.",
+                                )
+                                .into_any_element()
+                            } else {
+                                self.render_playlist_grid(&recent_albums, cx)
+                                    .into_any_element()
+                            }
+                        }
+                    }
+                }
+            } else if loading && !any_results {
                 skeleton_stream_rows(5).into_any_element()
             } else if !any_results {
                 self.render_empty_card(

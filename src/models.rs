@@ -527,6 +527,55 @@ pub enum AuthMode {
     OfficialOAuth21,
 }
 
+pub const MAX_RECENT_SEARCHES: usize = 25;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RecentSearchItem {
+    Artist { user: UserSummary },
+    Playlist { playlist: Playlist },
+    Track { track: Track },
+}
+
+impl RecentSearchItem {
+    pub fn matches(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Artist { user: a }, Self::Artist { user: b }) => a.id == b.id,
+            (Self::Playlist { playlist: a }, Self::Playlist { playlist: b }) => a.id == b.id,
+            (Self::Track { track: a }, Self::Track { track: b }) => a.id == b.id,
+            _ => false,
+        }
+    }
+}
+
+pub fn compact_playlist_for_recent(playlist: &Playlist) -> Playlist {
+    let mut compact = playlist.clone();
+    if compact.artwork_url.is_none() {
+        compact.artwork_url = compact.tracks.first().and_then(|t| t.artwork_url.clone());
+    }
+    compact.track_count = compact.track_count.max(compact.tracks.len());
+    compact.tracks.clear();
+    compact.track_ids.clear();
+    compact.needs_hydration = true;
+    compact
+}
+
+pub fn push_recent_query(queries: &mut Vec<String>, query: String) {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    queries.retain(|q| !q.eq_ignore_ascii_case(trimmed));
+    queries.insert(0, trimmed.to_string());
+    queries.truncate(MAX_RECENT_SEARCHES);
+}
+
+pub fn push_recent_search_item(items: &mut Vec<RecentSearchItem>, item: RecentSearchItem) {
+    items.retain(|existing| !existing.matches(&item));
+    items.insert(0, item);
+    items.truncate(MAX_RECENT_SEARCHES);
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub client_id: Option<String>,
@@ -545,6 +594,8 @@ pub struct AppConfig {
     pub oauth_expires_at: Option<u64>,
     pub volume: f32,
     pub recent_searches: Vec<String>,
+    #[serde(default)]
+    pub recent_search_items: Vec<RecentSearchItem>,
     #[serde(default = "default_dynamic_rim")]
     pub dynamic_rim: bool,
     #[serde(default)]
@@ -564,6 +615,7 @@ impl Default for AppConfig {
             oauth_expires_at: None,
             volume: 0.78,
             recent_searches: Vec::new(),
+            recent_search_items: Vec::new(),
             dynamic_rim: true,
             local_history: Vec::new(),
         }
@@ -701,5 +753,175 @@ mod tests {
 
         assert!(WaveformData::from_raw_samples(&[], 64).samples.is_empty());
         assert!(WaveformData::from_raw_samples(&[0.5], 0).samples.is_empty());
+    }
+
+    fn test_user(id: u64, name: &str) -> UserSummary {
+        UserSummary {
+            id,
+            username: name.to_string(),
+            full_name: None,
+            avatar_url: None,
+            permalink_url: None,
+            verified: false,
+            followers_count: 0,
+            track_count: 0,
+            city: None,
+            country_code: None,
+        }
+    }
+
+    fn test_track(id: u64, title: &str) -> Track {
+        Track {
+            id,
+            title: title.to_string(),
+            user: test_user(id + 100, "Artist"),
+            duration_ms: 120_000,
+            artwork_url: Some(format!("https://example.com/{id}.jpg")),
+            waveform_url: None,
+            permalink_url: None,
+            genre: None,
+            playback_count: 0,
+            likes_count: 0,
+            comment_count: 0,
+            reposts_count: 0,
+            description: None,
+            tag_list: None,
+            created_at: None,
+            license: None,
+            reposted_by: None,
+            transcodings: Vec::new(),
+            track_authorization: None,
+            official_stream_url: None,
+            streamable: true,
+            is_preview_only: false,
+        }
+    }
+
+    fn test_playlist(id: u64, title: &str, tracks: Vec<Track>) -> Playlist {
+        let track_ids = tracks.iter().map(|t| t.id).collect();
+        let track_count = tracks.len();
+        Playlist {
+            id,
+            title: title.to_string(),
+            user: test_user(id + 200, "Curator"),
+            artwork_url: None,
+            track_count,
+            duration_ms: 0,
+            tracks,
+            track_ids,
+            needs_hydration: false,
+            description: None,
+            is_album: false,
+            is_public: true,
+            likes_count: 0,
+            reposts_count: 0,
+            permalink_url: None,
+            created_at: None,
+            genre: None,
+            reposted_by: None,
+        }
+    }
+
+    #[test]
+    fn push_recent_query_dedups_and_caps() {
+        let mut queries = Vec::new();
+        for i in 0..(MAX_RECENT_SEARCHES + 5) {
+            push_recent_query(&mut queries, format!("  Query {i}  "));
+        }
+        assert_eq!(queries.len(), MAX_RECENT_SEARCHES);
+        assert_eq!(queries[0], format!("Query {}", MAX_RECENT_SEARCHES + 4));
+        assert_eq!(queries.last().unwrap(), "Query 5");
+
+        push_recent_query(&mut queries, "query 5".to_string());
+        assert_eq!(queries.len(), MAX_RECENT_SEARCHES);
+        assert_eq!(queries[0], "query 5");
+        assert_eq!(
+            queries.iter().filter(|q| q.eq_ignore_ascii_case("query 5")).count(),
+            1
+        );
+
+        push_recent_query(&mut queries, "   ".to_string());
+        assert_eq!(queries.len(), MAX_RECENT_SEARCHES);
+    }
+
+    #[test]
+    fn push_recent_search_item_dedups_by_kind_and_id_and_caps() {
+        let mut items = Vec::new();
+        push_recent_search_item(
+            &mut items,
+            RecentSearchItem::Artist {
+                user: test_user(1, "One"),
+            },
+        );
+        push_recent_search_item(
+            &mut items,
+            RecentSearchItem::Track {
+                track: test_track(1, "One Track"),
+            },
+        );
+        assert_eq!(items.len(), 2);
+
+        push_recent_search_item(
+            &mut items,
+            RecentSearchItem::Artist {
+                user: test_user(1, "One Updated"),
+            },
+        );
+        assert_eq!(items.len(), 2);
+        assert!(matches!(
+            &items[0],
+            RecentSearchItem::Artist { user } if user.username == "One Updated"
+        ));
+
+        for i in 2..(MAX_RECENT_SEARCHES as u64 + 6) {
+            push_recent_search_item(
+                &mut items,
+                RecentSearchItem::Track {
+                    track: test_track(i, &format!("Track {i}")),
+                },
+            );
+        }
+        assert_eq!(items.len(), MAX_RECENT_SEARCHES);
+        assert!(matches!(
+            &items[0],
+            RecentSearchItem::Track { track } if track.id == MAX_RECENT_SEARCHES as u64 + 5
+        ));
+    }
+
+    #[test]
+    fn compact_playlist_strips_tracks_and_keeps_artwork() {
+        let pl = test_playlist(42, "Mix", vec![test_track(7, "First")]);
+        let compact = compact_playlist_for_recent(&pl);
+        assert!(compact.tracks.is_empty());
+        assert!(compact.track_ids.is_empty());
+        assert!(compact.needs_hydration);
+        assert_eq!(compact.track_count, 1);
+        assert_eq!(
+            compact.artwork_url.as_deref(),
+            Some("https://example.com/7.jpg")
+        );
+    }
+
+    #[test]
+    fn app_config_recent_search_items_serde_round_trip_and_default() {
+        let legacy = r#"{"client_id":null,"oauth_token":null,"volume":0.5,"recent_searches":["old"]}"#;
+        let parsed: AppConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.recent_searches, vec!["old"]);
+        assert!(parsed.recent_search_items.is_empty());
+
+        let mut cfg = parsed;
+        push_recent_search_item(
+            &mut cfg.recent_search_items,
+            RecentSearchItem::Playlist {
+                playlist: compact_playlist_for_recent(&test_playlist(9, "Set", vec![])),
+            },
+        );
+        let json = serde_json::to_string(&cfg).unwrap();
+        let reloaded: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(reloaded.recent_search_items.len(), 1);
+        assert!(matches!(
+            &reloaded.recent_search_items[0],
+            RecentSearchItem::Playlist { playlist } if playlist.id == 9 && playlist.needs_hydration
+        ));
     }
 }

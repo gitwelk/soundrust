@@ -1,4 +1,4 @@
-use crate::models::{ArtistTab, UserSummary, format_compact_number};
+use crate::models::{ArtistTab, NavTab, UserSummary, format_compact_number};
 use crate::oauth;
 use crate::theme::Theme;
 use crate::ui::app_view::SoundrustApp;
@@ -35,6 +35,7 @@ impl SoundrustApp {
                     (_, t) => format!("{} followers · {t} tracks", user.format_followers()),
                 };
                 let user_for_follow = user.clone();
+                let user_for_open = user.clone();
 
                 obsidian_slab()
                     .id(SharedString::from(format!("{prefix}-artist-card-{uid}")))
@@ -47,6 +48,9 @@ impl SoundrustApp {
                     .cursor_pointer()
                     .hover(|s| s.border_color(Theme::hairline_prism()))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.active_tab == NavTab::Search {
+                            this.record_recent_artist(&user_for_open);
+                        }
                         this.open_artist(uid);
                         cx.notify();
                     }))
