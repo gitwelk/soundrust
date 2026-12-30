@@ -28,13 +28,15 @@ use crate::ui::window_chrome::{
 #[cfg(target_os = "linux")]
 use crate::ui::window_chrome::wrap_with_window_frame;
 use gpui::{
-    App, ClipboardItem, Context, Div, FocusHandle, Focusable, FontWeight, Hsla, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, Pixels, Point, Render, SharedString, Styled, Window,
-    div, linear_color_stop, linear_gradient, prelude::*, px, svg,
+    Animation, AnimationExt, App, ClipboardItem, Context, Div, FocusHandle, Focusable, FontWeight,
+    Hsla, Interpolate, IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels, Point,
+    Render, SharedString, SpringAnimation, SpringConfig, Styled, Window, div, ease_out_quint,
+    linear_color_stop, linear_gradient, prelude::*, px, svg,
 };
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 
@@ -229,6 +231,9 @@ pub struct SoundrustApp {
     inspector_tab: InspectorTab,
     nav_history: Vec<NavRoute>,
     nav_history_idx: usize,
+    nav_transition_gen: u64,
+    nav_transition_dir: f32,
+    last_sidebar_tab_idx: usize,
     pub(crate) active_input: ActiveInput,
 
     pub(crate) search_query: String,
@@ -433,6 +438,9 @@ impl SoundrustApp {
             inspector_tab: InspectorTab::Queue,
             nav_history: vec![NavRoute::Discover],
             nav_history_idx: 0,
+            nav_transition_gen: 0,
+            nav_transition_dir: 1.0,
+            last_sidebar_tab_idx: 0,
             active_input: ActiveInput::None,
             search_query: String::new(),
             show_token: false,
@@ -549,8 +557,45 @@ impl SoundrustApp {
         }
     }
 
+    fn sidebar_tab_index(tab: NavTab) -> Option<usize> {
+        match tab {
+            NavTab::Discover => Some(0),
+            NavTab::Playlists => Some(1),
+            NavTab::Likes => Some(2),
+            NavTab::Following => Some(3),
+            NavTab::History => Some(4),
+            NavTab::Search => Some(5),
+            NavTab::Settings => Some(6),
+            NavTab::Artist | NavTab::Track | NavTab::Queue => None,
+        }
+    }
+
+    fn record_nav_transition(&mut self, from_tab: NavTab, to_tab: NavTab) {
+        if from_tab == to_tab {
+            return;
+        }
+        self.nav_transition_dir =
+            match (Self::sidebar_tab_index(from_tab), Self::sidebar_tab_index(to_tab)) {
+                (Some(from), Some(to)) => {
+                    if to > from {
+                        1.0
+                    } else {
+                        -1.0
+                    }
+                }
+                _ => 1.0,
+            };
+        if let Some(idx) = Self::sidebar_tab_index(to_tab) {
+            self.last_sidebar_tab_idx = idx;
+        }
+        self.nav_transition_gen = self.nav_transition_gen.wrapping_add(1).max(1);
+    }
+
     fn navigate_route(&mut self, route: NavRoute, push_history: bool) {
-        self.active_tab = route.tab();
+        let prev_tab = self.active_tab;
+        let next_tab = route.tab();
+        self.record_nav_transition(prev_tab, next_tab);
+        self.active_tab = next_tab;
         match &route {
             NavRoute::PlaylistDetail(id) => {
                 let pl_id = *id;
@@ -683,6 +728,7 @@ impl SoundrustApp {
         let pl_id = pl.id;
         let needs_full_fetch = pl.tracks.is_empty() && pl.track_ids.is_empty();
         let needs_hydration = pl.needs_hydration;
+        self.record_nav_transition(self.active_tab, NavTab::Playlists);
         self.active_tab = NavTab::Playlists;
         self.selected_playlist = Some(pl.clone());
         if needs_full_fetch {
@@ -3715,13 +3761,69 @@ impl SoundrustApp {
                                     .child("Ctrl+K"),
                             ),
                     )
-                    .child(
+                    .child({
+                        const NAV_ROW_HEIGHT: f32 = 36.0;
+                        const NAV_ROW_GAP: f32 = 3.0;
+                        const NAV_ROW_STEP: f32 = NAV_ROW_HEIGHT + NAV_ROW_GAP;
+                        let active_sidebar_idx = Self::sidebar_tab_index(active_tab);
+                        let indicator_idx =
+                            active_sidebar_idx.unwrap_or(self.last_sidebar_tab_idx);
+                        let indicator_target_y = indicator_idx as f32 * NAV_ROW_STEP;
+                        let indicator_target_opacity =
+                            if active_sidebar_idx.is_some() { 1.0 } else { 0.0 };
+                        let pill_spring = SpringConfig::new(460.0, 36.0, 1.0);
+                        let fade_spring = SpringConfig::new(420.0, 38.0, 1.0);
+                        let item_spring = SpringConfig::new(440.0, 38.0, 1.0);
+                        let hover_bg = Theme::with_alpha(Theme::text_primary(), 0.045);
+
                         div()
+                            .relative()
                             .flex()
                             .flex_col()
-                            .gap(px(3.0))
+                            .gap(px(NAV_ROW_GAP))
+                            .child(
+                                div()
+                                    .id("sidebar-nav-indicator")
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .h(px(NAV_ROW_HEIGHT))
+                                    .rounded(px(10.0))
+                                    .overflow_hidden()
+                                    .border_1()
+                                    .border_color(Theme::hairline_strong())
+                                    .bg(linear_gradient(
+                                        180.0,
+                                        linear_color_stop(Theme::bg_row_active_top(), 0.0),
+                                        linear_color_stop(Theme::bg_row_active_bot(), 1.0),
+                                    ))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left_0()
+                                            .top(px(8.0))
+                                            .bottom(px(8.0))
+                                            .w(px(2.5))
+                                            .rounded_r(px(3.0))
+                                            .bg(Theme::sc_orange()),
+                                    )
+                                    .with_spring(
+                                        "sidebar-nav-indicator-y",
+                                        SpringAnimation::new(pill_spring).to(indicator_target_y),
+                                        |el, y| el.top(px(y)),
+                                    )
+                                    .with_spring(
+                                        "sidebar-nav-indicator-opacity",
+                                        SpringAnimation::new(fade_spring)
+                                            .to(indicator_target_opacity),
+                                        |el, a| {
+                                            el.map_element(|inner| inner.opacity(a.clamp(0.0, 1.0)))
+                                        },
+                                    ),
+                            )
                             .children(nav_items.into_iter().map(|(tab, icon, label)| {
                                 let is_active = active_tab == tab;
+                                let target_active = if is_active { 1.0_f32 } else { 0.0_f32 };
                                 let count = match tab {
                                     NavTab::Playlists if !self.playlists.is_empty() => {
                                         Some(self.playlists.len().to_string())
@@ -3744,7 +3846,7 @@ impl SoundrustApp {
                                 div()
                                     .id(SharedString::from(format!("nav-{label}")))
                                     .relative()
-                                    .h(px(36.0))
+                                    .h(px(NAV_ROW_HEIGHT))
                                     .px(px(12.0))
                                     .rounded(px(10.0))
                                     .overflow_hidden()
@@ -3752,38 +3854,13 @@ impl SoundrustApp {
                                     .items_center()
                                     .justify_between()
                                     .border_1()
+                                    .border_color(Theme::with_alpha(Theme::text_primary(), 0.0))
                                     .cursor_pointer()
-                                    .when(is_active, |el| {
-                                        el.bg(linear_gradient(
-                                            180.0,
-                                            linear_color_stop(Theme::bg_row_active_top(), 0.0),
-                                            linear_color_stop(Theme::bg_row_active_bot(), 1.0),
-                                        ))
-                                        .border_color(Theme::hairline_strong())
-                                    })
-                                    .when(!is_active, |el| {
-                                        el.border_color(Theme::with_alpha(
-                                            Theme::text_primary(),
-                                            0.0,
-                                        ))
-                                        .hover(|s| s.bg(Theme::bg_hover()))
-                                    })
+                                    .when(!is_active, |el| el.hover(|s| s.bg(hover_bg)))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.navigate_to(tab, None, true);
                                         cx.notify();
                                     }))
-                                    .when(is_active, |el| {
-                                        el.child(
-                                            div()
-                                                .absolute()
-                                                .left_0()
-                                                .top(px(8.0))
-                                                .bottom(px(8.0))
-                                                .w(px(2.5))
-                                                .rounded_r(px(3.0))
-                                                .bg(Theme::sc_orange()),
-                                        )
-                                    })
                                     .child(
                                         div()
                                             .flex()
@@ -3791,38 +3868,64 @@ impl SoundrustApp {
                                             .gap(px(11.0))
                                             .child(
                                                 div()
+                                                    .id(SharedString::from(format!(
+                                                        "nav-icon-{label}"
+                                                    )))
                                                     .w(px(18.0))
                                                     .h(px(18.0))
                                                     .flex_shrink_0()
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .child(
-                                                        svg()
-                                                            .data(icon)
-                                                            .w(px(18.0))
-                                                            .h(px(18.0))
-                                                            .text_color(if is_active {
-                                                                Theme::sc_orange()
-                                                            } else {
-                                                                Theme::text_secondary()
-                                                            }),
+                                                    .with_spring(
+                                                        SharedString::from(format!(
+                                                            "nav-icon-color-{label}"
+                                                        )),
+                                                        SpringAnimation::new(item_spring)
+                                                            .to(target_active),
+                                                        move |el, t| {
+                                                            let color = Hsla::interpolate(
+                                                                Theme::text_secondary(),
+                                                                Theme::sc_orange(),
+                                                                t.clamp(0.0, 1.0),
+                                                            );
+                                                            el.child(
+                                                                svg()
+                                                                    .data(icon)
+                                                                    .w(px(18.0))
+                                                                    .h(px(18.0))
+                                                                    .text_color(color),
+                                                            )
+                                                        },
                                                     ),
                                             )
                                             .child(
                                                 div()
+                                                    .id(SharedString::from(format!(
+                                                        "nav-label-{label}"
+                                                    )))
                                                     .text_size(px(13.5))
                                                     .font_weight(if is_active {
                                                         FontWeight::SEMIBOLD
                                                     } else {
                                                         FontWeight::MEDIUM
                                                     })
-                                                    .text_color(if is_active {
-                                                        Theme::text_primary()
-                                                    } else {
-                                                        Theme::text_secondary()
-                                                    })
-                                                    .child(label),
+                                                    .child(label)
+                                                    .with_spring(
+                                                        SharedString::from(format!(
+                                                            "nav-label-color-{label}"
+                                                        )),
+                                                        SpringAnimation::new(item_spring)
+                                                            .to(target_active),
+                                                        |el, t| {
+                                                            let color = Hsla::interpolate(
+                                                                Theme::text_secondary(),
+                                                                Theme::text_primary(),
+                                                                t.clamp(0.0, 1.0),
+                                                            );
+                                                            el.text_color(color)
+                                                        },
+                                                    ),
                                             ),
                                     )
                                     .when_some(count, |el, c| {
@@ -3833,8 +3936,8 @@ impl SoundrustApp {
                                                 .child(c),
                                         )
                                     })
-                            })),
-                    )
+                            }))
+                    })
                     .child(hairline_h())
                     .child(
                         div()
@@ -4272,10 +4375,27 @@ impl SoundrustApp {
                         ),
                 ))
                 .child(block_window_drag(
-                    div()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .child(breadcrumb),
+                    div().min_w_0().overflow_hidden().child({
+                        let nav_gen = self.nav_transition_gen;
+                        let nav_dir = self.nav_transition_dir;
+                        let bc_wrap = div().relative().min_w_0().overflow_hidden().child(breadcrumb);
+                        if nav_gen > 0 {
+                            bc_wrap
+                                .with_animation(
+                                    ("topbar-breadcrumb-transition", nav_gen),
+                                    Animation::new(Duration::from_millis(200))
+                                        .with_easing(ease_out_quint()),
+                                    move |el, delta| {
+                                        let alpha = (delta * 1.2).clamp(0.0, 1.0);
+                                        let offset_y = (1.0 - delta) * 6.0 * nav_dir;
+                                        el.opacity(alpha).top(px(offset_y))
+                                    },
+                                )
+                                .into_any_element()
+                        } else {
+                            bc_wrap.into_any_element()
+                        }
+                    }),
                 )),
         )
         .when_some(center_control, |el, ctrl| {
@@ -8058,13 +8178,36 @@ impl Render for SoundrustApp {
                                             .px(px(28.0))
                                             .pt(px(24.0))
                                             .pb(px(124.0))
-                                            .child(
-                                                div()
+                                            .child({
+                                                let nav_gen = self.nav_transition_gen;
+                                                let nav_dir = self.nav_transition_dir;
+                                                let content_wrap = div()
+                                                    .relative()
                                                     .w_full()
                                                     .max_w(px(1100.0))
                                                     .mx_auto()
-                                                    .child(self.render_content(cx)),
-                                            ),
+                                                    .child(self.render_content(cx));
+                                                if nav_gen > 0 {
+                                                    content_wrap
+                                                        .with_animation(
+                                                            ("content-tab-transition", nav_gen),
+                                                            Animation::new(Duration::from_millis(
+                                                                240,
+                                                            ))
+                                                            .with_easing(ease_out_quint()),
+                                                            move |el, delta| {
+                                                                let alpha =
+                                                                    (delta * 1.15).clamp(0.0, 1.0);
+                                                                let offset_y =
+                                                                    (1.0 - delta) * 14.0 * nav_dir;
+                                                                el.opacity(alpha).top(px(offset_y))
+                                                            },
+                                                        )
+                                                        .into_any_element()
+                                                } else {
+                                                    content_wrap.into_any_element()
+                                                }
+                                            }),
                                     )
                                     .when(inspector_open, |el| {
                                         el.child(hairline_v()).child(self.render_inspector(cx))
