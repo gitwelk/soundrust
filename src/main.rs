@@ -63,7 +63,7 @@ fn main() {
             },
             move |window, cx| cx.new(|cx| SoundrustApp::new(rt, window, cx)),
         )
-        .expect("failed to open Soundrust window");
+        .detach_and_log_err(cx);
 
         cx.activate(true);
     });

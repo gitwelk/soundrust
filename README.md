@@ -25,7 +25,7 @@ Lightweight cross-platform SoundCloud desktop client built with **Rust** and **G
   - Windows: `winget install shinchiro.mpv`
 
 ### Build Dependencies
-- **Rust** toolchain (`edition = 2024`).
+- **Rust** `1.101.0` (`edition = 2024`).
 - **Linux**: Vulkan loader/drivers, `wayland`, `libxcb`, `libxkbcommon`, `fontconfig`, `freetype2`, `pkg-config`.
 - **Windows**: Standard MSVC build tools.
 
