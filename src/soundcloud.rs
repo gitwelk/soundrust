@@ -6,7 +6,9 @@ use crate::oauth::{self, OAuthTokenSet};
 use anyhow::{Context, Result, anyhow};
 use regex::Regex;
 use reqwest::Method;
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT};
+use reqwest::header::{
+    ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, ORIGIN, REFERER, USER_AGENT,
+};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -281,6 +283,11 @@ impl SoundCloudClient {
             None
         };
         let mut req = self.http.request(method, url);
+        if url.starts_with(API_V2) {
+            req = req
+                .header(ORIGIN, "https://soundcloud.com")
+                .header(REFERER, "https://soundcloud.com/");
+        }
         if let Some(tok) = token {
             req = req.header(AUTHORIZATION, format!("OAuth {tok}"));
         }
@@ -317,23 +324,27 @@ impl SoundCloudClient {
             if retry.status().is_success() {
                 return Ok(retry);
             }
-            return Err(anyhow!("SoundCloud API HTTP {}", retry.status()));
+            return Err(format_api_error(retry).await);
         }
 
-        if is_v2 && matches!(status.as_u16(), 401 | 403) && url.contains("client_id=") {
-            if let Ok(new_cid) = self.refresh_client_id().await {
-                let updated_url = replace_query_param(url, "client_id", &new_cid);
-                let retry = self
-                    .send_request(method, &updated_url, send_auth, body)
-                    .await?;
-                if retry.status().is_success() {
-                    return Ok(retry);
-                }
-                return Err(anyhow!("SoundCloud API HTTP {}", retry.status()));
+        let is_bot_blocked = resp.headers().contains_key("x-dd-b");
+        if is_v2
+            && !is_bot_blocked
+            && matches!(status.as_u16(), 401 | 403)
+            && url.contains("client_id=")
+            && let Ok(new_cid) = self.refresh_client_id().await
+        {
+            let updated_url = replace_query_param(url, "client_id", &new_cid);
+            let retry = self
+                .send_request(method, &updated_url, send_auth, body)
+                .await?;
+            if retry.status().is_success() {
+                return Ok(retry);
             }
+            return Err(format_api_error(retry).await);
         }
 
-        Err(anyhow!("SoundCloud API HTTP {status}"))
+        Err(format_api_error(resp).await)
     }
 
     async fn get_json_with_retry(&self, url: &str, is_v2: bool, send_auth: bool) -> Result<Value> {
@@ -2550,6 +2561,67 @@ pub async fn fetch_waveform(waveform_url: &str, seed: u64, bars: usize) -> Wavef
     }
 }
 
+fn extract_error_detail(has_dd_block_header: bool, body: &str) -> Option<String> {
+    let trimmed = body.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if has_dd_block_header || lower.contains("captcha-delivery.com") {
+        return Some("blocked by DataDome anti-bot check".to_string());
+    }
+    if lower.contains("cloudfront") && lower.contains("request could not be satisfied")
+        || lower.contains("request blocked")
+    {
+        return Some("blocked by CloudFront WAF".to_string());
+    }
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        let msg = val
+            .get("error_message")
+            .and_then(Value::as_str)
+            .or_else(|| val.get("error").and_then(Value::as_str))
+            .or_else(|| val.get("message").and_then(Value::as_str))
+            .or_else(|| {
+                val.get("errors")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(|e| {
+                        e.get("error_message")
+                            .and_then(Value::as_str)
+                            .or_else(|| e.get("message").and_then(Value::as_str))
+                    })
+            });
+        if let Some(m) = msg.map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(truncate_error_text(m, 140));
+        }
+    }
+    if lower.starts_with("<!doctype") || lower.starts_with("<html") {
+        return None;
+    }
+    Some(truncate_error_text(trimmed, 140))
+}
+
+fn truncate_error_text(text: &str, max_chars: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let shortened: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{shortened}...")
+    } else {
+        shortened
+    }
+}
+
+async fn format_api_error(resp: reqwest::Response) -> anyhow::Error {
+    let status = resp.status();
+    let has_dd_block = resp.headers().contains_key("x-dd-b");
+    let body = resp.text().await.unwrap_or_default();
+    match extract_error_detail(has_dd_block, &body) {
+        Some(detail) => anyhow!("SoundCloud API HTTP {status}: {detail}"),
+        None => anyhow!("SoundCloud API HTTP {status}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2635,5 +2707,39 @@ mod tests {
             "https://api-v2.soundcloud.com/me?limit=20&client_id=abc"
         );
         assert_eq!(ensure_query_param(url, "client_id", "abc"), url);
+    }
+
+    #[test]
+    fn extract_error_detail_identifies_common_403_causes() {
+        assert_eq!(
+            extract_error_detail(true, ""),
+            Some("blocked by DataDome anti-bot check".to_string())
+        );
+        assert_eq!(
+            extract_error_detail(
+                false,
+                r#"{"url":"https://geo.captcha-delivery.com/captcha/"}"#
+            ),
+            Some("blocked by DataDome anti-bot check".to_string())
+        );
+        assert_eq!(
+            extract_error_detail(
+                false,
+                "<html><title>ERROR: The request could not be satisfied</title>Generated by cloudfront</html>"
+            ),
+            Some("blocked by CloudFront WAF".to_string())
+        );
+        assert_eq!(
+            extract_error_detail(
+                false,
+                r#"{"errors":[{"error_message":"403 - Forbidden"}]}"#
+            ),
+            Some("403 - Forbidden".to_string())
+        );
+        assert_eq!(
+            extract_error_detail(false, r#"{"message":"insufficient scope"}"#),
+            Some("insufficient scope".to_string())
+        );
+        assert_eq!(extract_error_detail(false, "   "), None);
     }
 }
