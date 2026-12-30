@@ -188,16 +188,21 @@ mod platform {
                     icons: load_tray_icon(),
                     tx,
                 };
-                if let Ok(handle) = tray.assume_sni_available(true).spawn().await {
-                    *handle_out.lock() = Some(handle.clone());
-                    avail_out.store(true, Ordering::Release);
-                    let current = latest_out.lock().clone();
-                    if current != state_clone {
-                        let _ = handle
-                            .update(move |tray: &mut LinuxTray| {
-                                tray.state = current;
-                            })
-                            .await;
+                match tray.assume_sni_available(true).spawn().await {
+                    Ok(handle) => {
+                        *handle_out.lock() = Some(handle.clone());
+                        avail_out.store(true, Ordering::Release);
+                        let current = latest_out.lock().clone();
+                        if current != state_clone {
+                            let _ = handle
+                                .update(move |tray: &mut LinuxTray| {
+                                    tray.state = current;
+                                })
+                                .await;
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("failed to start system tray: {err}");
                     }
                 }
             });

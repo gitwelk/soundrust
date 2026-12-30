@@ -12,8 +12,8 @@ mod tray;
 mod ui;
 
 use gpui::{
-    App, Bounds, Entity, Global, TitlebarOptions, Window, WindowBounds, WindowDecorations,
-    WindowOptions, prelude::*, px, size,
+    App, Bounds, Entity, Global, QuitMode, TitlebarOptions, Window, WindowBounds,
+    WindowDecorations, WindowOptions, prelude::*, px, size,
 };
 use std::sync::Arc;
 use ui::SoundrustApp;
@@ -142,7 +142,9 @@ fn main() {
             .expect("failed to build tokio runtime"),
     );
 
-    gpui_platform::application().run(move |cx: &mut App| {
+    gpui_platform::application()
+        .with_quit_mode(QuitMode::Explicit)
+        .run(move |cx: &mut App| {
         cx.set_app_identity(APP_ID, "Soundrust");
 
         let bounds = WindowBounds::Windowed(Bounds::centered(None, size(px(1360.0), px(840.0)), cx));
