@@ -5,19 +5,249 @@ pub enum NavTab {
     #[default]
     Discover,
     Search,
+    Artist,
+    Track,
     Likes,
+    Following,
+    History,
     Playlists,
     Queue,
     Settings,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NavRoute {
+    Discover,
+    Search,
+    Artist(u64),
+    Track(u64),
+    Likes,
+    Following,
+    History,
+    Playlists,
+    PlaylistDetail(u64),
+    Queue,
+    Settings,
+}
+
+impl NavRoute {
+    pub fn tab(&self) -> NavTab {
+        match self {
+            Self::Discover => NavTab::Discover,
+            Self::Search => NavTab::Search,
+            Self::Artist(_) => NavTab::Artist,
+            Self::Track(_) => NavTab::Track,
+            Self::Likes => NavTab::Likes,
+            Self::Following => NavTab::Following,
+            Self::History => NavTab::History,
+            Self::Playlists | Self::PlaylistDetail(_) => NavTab::Playlists,
+            Self::Queue => NavTab::Queue,
+            Self::Settings => NavTab::Settings,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchTab {
+    #[default]
+    All,
+    Tracks,
+    Artists,
+    Playlists,
+    Albums,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ArtistTab {
+    #[default]
+    Tracks,
+    Popular,
+    Albums,
+    Playlists,
+    Likes,
+    Reposts,
+    Following,
+    Followers,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LikesTab {
+    #[default]
+    Tracks,
+    Sets,
+    Reposts,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChartKind {
+    #[default]
+    Top,
+    Trending,
+}
+
+impl ChartKind {
+    pub fn api_value(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Trending => "trending",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RepeatMode {
+    #[default]
+    Off,
+    All,
+    One,
+}
+
+impl RepeatMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::All,
+            Self::All => Self::One,
+            Self::One => Self::Off,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CommentSort {
+    #[default]
+    Newest,
+    Timestamp,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GenreOption {
+    pub label: &'static str,
+    pub urn: &'static str,
+}
+
+pub const CHART_GENRES: &[GenreOption] = &[
+    GenreOption { label: "All music", urn: "soundcloud:genres:all-music" },
+    GenreOption { label: "Electronic", urn: "soundcloud:genres:electronic" },
+    GenreOption { label: "Hip-hop & Rap", urn: "soundcloud:genres:hiphoprap" },
+    GenreOption { label: "House", urn: "soundcloud:genres:house" },
+    GenreOption { label: "Techno", urn: "soundcloud:genres:techno" },
+    GenreOption { label: "Ambient", urn: "soundcloud:genres:ambient" },
+    GenreOption { label: "Drum & Bass", urn: "soundcloud:genres:drumbass" },
+    GenreOption { label: "Dubstep", urn: "soundcloud:genres:dubstep" },
+    GenreOption { label: "Trap", urn: "soundcloud:genres:trap" },
+    GenreOption { label: "Indie", urn: "soundcloud:genres:indie" },
+    GenreOption { label: "Pop", urn: "soundcloud:genres:pop" },
+    GenreOption { label: "Rock", urn: "soundcloud:genres:rock" },
+    GenreOption { label: "R&B & Soul", urn: "soundcloud:genres:rbsoul" },
+    GenreOption { label: "Dance & EDM", urn: "soundcloud:genres:danceedm" },
+    GenreOption { label: "Lo-Fi", urn: "soundcloud:genres:deephouse" },
+    GenreOption { label: "Jazz & Blues", urn: "soundcloud:genres:jazzblues" },
+    GenreOption { label: "Classical", urn: "soundcloud:genres:classical" },
+    GenreOption { label: "Soundtrack", urn: "soundcloud:genres:soundtrack" },
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UserSummary {
     pub id: u64,
     pub username: String,
+    #[serde(default)]
+    pub full_name: Option<String>,
     pub avatar_url: Option<String>,
     pub permalink_url: Option<String>,
     pub verified: bool,
+    #[serde(default)]
+    pub followers_count: u64,
+    #[serde(default)]
+    pub track_count: u64,
+    #[serde(default)]
+    pub city: Option<String>,
+    #[serde(default)]
+    pub country_code: Option<String>,
+}
+
+impl UserSummary {
+    pub fn display_avatar(&self) -> Option<String> {
+        self.avatar_url
+            .as_deref()
+            .map(|url| url.replace("-large.", "-t500x500."))
+    }
+
+    pub fn location(&self) -> Option<String> {
+        let city = self.city.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let country = self
+            .country_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (city, country) {
+            (Some(c), Some(co)) => Some(format!("{c}, {co}")),
+            (Some(c), None) => Some(c.to_string()),
+            (None, Some(co)) => Some(co.to_string()),
+            (None, None) => None,
+        }
+    }
+
+    pub fn format_followers(&self) -> String {
+        format_compact_number(self.followers_count)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserProfile {
+    pub id: u64,
+    pub username: String,
+    pub full_name: Option<String>,
+    pub avatar_url: Option<String>,
+    pub banner_url: Option<String>,
+    pub permalink_url: Option<String>,
+    pub verified: bool,
+    pub description: Option<String>,
+    pub city: Option<String>,
+    pub country_code: Option<String>,
+    pub followers_count: u64,
+    pub followings_count: u64,
+    pub track_count: u64,
+    pub playlist_count: u64,
+    pub likes_count: u64,
+    pub reposts_count: u64,
+}
+
+impl UserProfile {
+    pub fn display_avatar(&self) -> Option<String> {
+        self.avatar_url
+            .as_deref()
+            .map(|url| url.replace("-large.", "-t500x500."))
+    }
+
+    pub fn location(&self) -> Option<String> {
+        let city = self.city.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let country = self
+            .country_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (city, country) {
+            (Some(c), Some(co)) => Some(format!("{c}, {co}")),
+            (Some(c), None) => Some(c.to_string()),
+            (None, Some(co)) => Some(co.to_string()),
+            (None, None) => None,
+        }
+    }
+
+    pub fn to_summary(&self) -> UserSummary {
+        UserSummary {
+            id: self.id,
+            username: self.username.clone(),
+            full_name: self.full_name.clone(),
+            avatar_url: self.avatar_url.clone(),
+            permalink_url: self.permalink_url.clone(),
+            verified: self.verified,
+            followers_count: self.followers_count,
+            track_count: self.track_count,
+            city: self.city.clone(),
+            country_code: self.country_code.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,6 +262,20 @@ pub struct Track {
     pub genre: Option<String>,
     pub playback_count: u64,
     pub likes_count: u64,
+    #[serde(default)]
+    pub comment_count: u64,
+    #[serde(default)]
+    pub reposts_count: u64,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub tag_list: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub license: Option<String>,
+    #[serde(default)]
+    pub reposted_by: Option<String>,
     pub transcodings: Vec<Transcoding>,
     #[serde(default)]
     pub track_authorization: Option<String>,
@@ -39,7 +283,6 @@ pub struct Track {
     pub official_stream_url: Option<String>,
     pub streamable: bool,
     pub is_preview_only: bool,
-    pub is_demo: bool,
 }
 
 impl Track {
@@ -60,6 +303,59 @@ impl Track {
 
     pub fn format_likes(&self) -> String {
         format_compact_number(self.likes_count)
+    }
+
+    pub fn format_reposts(&self) -> String {
+        format_compact_number(self.reposts_count)
+    }
+
+    pub fn format_comments(&self) -> String {
+        format_compact_number(self.comment_count)
+    }
+
+    pub fn format_date(&self) -> Option<String> {
+        format_iso_date(self.created_at.as_deref()?)
+    }
+
+    pub fn parsed_tags(&self) -> Vec<String> {
+        let Some(raw) = self.tag_list.as_deref() else {
+            return Vec::new();
+        };
+        let mut tags = Vec::new();
+        let mut chars = raw.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c.is_whitespace() {
+                continue;
+            }
+            if c == '"' {
+                let mut buf = String::new();
+                for inner in chars.by_ref() {
+                    if inner == '"' {
+                        break;
+                    }
+                    buf.push(inner);
+                }
+                let t = buf.trim();
+                if !t.is_empty() {
+                    tags.push(t.to_string());
+                }
+            } else {
+                let mut buf = String::from(c);
+                while let Some(&next) = chars.peek() {
+                    if next.is_whitespace() {
+                        break;
+                    }
+                    buf.push(chars.next().unwrap());
+                }
+                if !buf.is_empty() {
+                    tags.push(buf);
+                }
+            }
+            if tags.len() >= 12 {
+                break;
+            }
+        }
+        tags
     }
 }
 
@@ -86,6 +382,28 @@ pub struct Playlist {
     pub track_ids: Vec<u64>,
     #[serde(default)]
     pub needs_hydration: bool,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub is_album: bool,
+    #[serde(default = "default_true")]
+    pub is_public: bool,
+    #[serde(default)]
+    pub likes_count: u64,
+    #[serde(default)]
+    pub reposts_count: u64,
+    #[serde(default)]
+    pub permalink_url: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub genre: Option<String>,
+    #[serde(default)]
+    pub reposted_by: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Playlist {
@@ -93,6 +411,7 @@ impl Playlist {
         self.artwork_url
             .as_deref()
             .or_else(|| self.tracks.first().and_then(|t| t.artwork_url.as_deref()))
+            .or(self.user.avatar_url.as_deref())
             .map(|url| url.replace("-large.", "-t500x500."))
     }
 
@@ -100,10 +419,43 @@ impl Playlist {
         let mins = ((self.duration_ms / 1000) + 30) / 60;
         if mins == 0 {
             "0 min".to_string()
+        } else if mins >= 60 {
+            format!("{}h {}m", mins / 60, mins % 60)
         } else {
             format!("{mins} min")
         }
     }
+
+    pub fn kind_label(&self) -> &'static str {
+        if self.is_album { "Album" } else { "Playlist" }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Comment {
+    pub id: u64,
+    pub body: String,
+    pub timestamp_ms: u64,
+    pub created_at: Option<String>,
+    pub user: UserSummary,
+    pub track_id: u64,
+}
+
+impl Comment {
+    pub fn format_timestamp(&self) -> String {
+        format_seconds((self.timestamp_ms / 1000) as f64)
+    }
+
+    pub fn format_date(&self) -> Option<String> {
+        format_iso_date(self.created_at.as_deref()?)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ResolvedResource {
+    Track(Track),
+    Playlist(Playlist),
+    User(UserProfile),
 }
 
 #[derive(Debug, Clone)]
@@ -180,6 +532,8 @@ pub struct AppConfig {
     pub recent_searches: Vec<String>,
     #[serde(default = "default_dynamic_rim")]
     pub dynamic_rim: bool,
+    #[serde(default)]
+    pub local_history: Vec<Track>,
 }
 
 impl Default for AppConfig {
@@ -196,6 +550,7 @@ impl Default for AppConfig {
             volume: 0.78,
             recent_searches: Vec::new(),
             dynamic_rim: true,
+            local_history: Vec::new(),
         }
     }
 }
@@ -207,6 +562,7 @@ pub struct AuthStatus {
     pub auth_mode: AuthMode,
     pub user_id: Option<u64>,
     pub username: Option<String>,
+    pub avatar_url: Option<String>,
     pub mode_label: String,
 }
 
@@ -214,6 +570,32 @@ pub struct AuthStatus {
 pub struct PagedResult<T> {
     pub items: Vec<T>,
     pub next_href: Option<String>,
+}
+
+impl<T> Default for PagedResult<T> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            next_href: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LibrarySnapshot {
+    pub liked_track_ids: Vec<u64>,
+    pub liked_playlist_ids: Vec<u64>,
+    pub following_ids: Vec<u64>,
+    pub reposted_track_ids: Vec<u64>,
+    pub reposted_playlist_ids: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SearchAllResult {
+    pub tracks: Vec<Track>,
+    pub users: Vec<UserSummary>,
+    pub playlists: Vec<Playlist>,
+    pub albums: Vec<Playlist>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -271,5 +653,16 @@ pub fn format_compact_number(value: u64) -> String {
         format!("{:.1}K", value as f64 / 1_000.0)
     } else {
         value.to_string()
+    }
+}
+
+pub fn format_iso_date(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 10 && trimmed.as_bytes().get(4) == Some(&b'-') {
+        Some(trimmed[..10].to_string())
+    } else if trimmed.len() >= 10 && trimmed.as_bytes().get(4) == Some(&b'/') {
+        Some(trimmed[..10].replace('/', "-"))
+    } else {
+        None
     }
 }

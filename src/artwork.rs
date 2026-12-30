@@ -1,10 +1,33 @@
 use gpui::{Hsla, RenderImage, rgba};
 use image::{Frame, ImageBuffer, Rgba, imageops::FilterType};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 
-const MAX_CACHED_IMAGES: usize = 48;
+const MAX_CACHED_IMAGES: usize = 256;
 const THUMB_SIZE: u32 = 192;
+const FAILURE_COOLDOWN: Duration = Duration::from_secs(20);
+const MAX_CONCURRENT_FETCHES: usize = 10;
+const ARTWORK_UA: &str =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+fn shared_http() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent(ARTWORK_UA)
+            .timeout(Duration::from_secs(12))
+            .pool_max_idle_per_host(12)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+fn fetch_semaphore() -> &'static Semaphore {
+    static SEM: OnceLock<Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| Semaphore::new(MAX_CONCURRENT_FETCHES))
+}
 
 #[derive(Clone)]
 pub struct CachedArtwork {
@@ -16,6 +39,7 @@ pub struct ArtworkCache {
     entries: HashMap<String, CachedArtwork>,
     order: VecDeque<String>,
     in_flight: HashSet<String>,
+    failed_until: HashMap<String, Instant>,
 }
 
 impl ArtworkCache {
@@ -24,6 +48,7 @@ impl ArtworkCache {
             entries: HashMap::new(),
             order: VecDeque::new(),
             in_flight: HashSet::new(),
+            failed_until: HashMap::new(),
         }
     }
 
@@ -38,6 +63,12 @@ impl ArtworkCache {
         if self.entries.contains_key(url) || self.in_flight.contains(url) {
             return false;
         }
+        if let Some(&until) = self.failed_until.get(url) {
+            if Instant::now() < until {
+                return false;
+            }
+            self.failed_until.remove(url);
+        }
         self.in_flight.insert(url.to_string());
         true
     }
@@ -45,8 +76,11 @@ impl ArtworkCache {
     pub fn finish_fetch(&mut self, url: String, result: Option<CachedArtwork>) {
         self.in_flight.remove(&url);
         let Some(art) = result else {
+            self.failed_until
+                .insert(url, Instant::now() + FAILURE_COOLDOWN);
             return;
         };
+        self.failed_until.remove(&url);
         if self.entries.len() >= MAX_CACHED_IMAGES
             && let Some(oldest) = self.order.pop_front()
         {
@@ -59,12 +93,31 @@ impl ArtworkCache {
 }
 
 pub async fn fetch_and_decode(url: &str) -> Option<CachedArtwork> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .ok()?;
-    let bytes = client.get(url).send().await.ok()?.bytes().await.ok()?;
-    decode_artwork_bytes(bytes.to_vec())
+    let _permit = fetch_semaphore().acquire().await.ok()?;
+    let client = shared_http();
+    let mut candidates = vec![url.to_string()];
+    if url.contains("-t500x500.") {
+        candidates.push(url.replace("-t500x500.", "-t300x300."));
+        candidates.push(url.replace("-t500x500.", "-large."));
+    } else if url.contains("-t300x300.") {
+        candidates.push(url.replace("-t300x300.", "-large."));
+    }
+
+    for candidate in candidates {
+        let Ok(resp) = client.get(&candidate).send().await else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(bytes) = resp.bytes().await else {
+            continue;
+        };
+        if let Some(decoded) = decode_artwork_bytes(bytes.to_vec()) {
+            return Some(decoded);
+        }
+    }
+    None
 }
 
 fn decode_artwork_bytes(bytes: Vec<u8>) -> Option<CachedArtwork> {
@@ -78,6 +131,12 @@ fn decode_artwork_bytes(bytes: Vec<u8>) -> Option<CachedArtwork> {
         image: Arc::new(RenderImage::new(vec![frame])),
         accent,
     })
+}
+
+pub fn decode_embedded_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    let decoded = image::load_from_memory(bytes).ok()?;
+    let bgra = rgba_to_bgra(decoded.to_rgba8());
+    Some(Arc::new(RenderImage::new(vec![Frame::new(bgra)])))
 }
 
 fn rgba_to_bgra(mut img: ImageBuffer<Rgba<u8>, Vec<u8>>) -> ImageBuffer<Rgba<u8>, Vec<u8>> {

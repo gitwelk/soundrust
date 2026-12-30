@@ -107,6 +107,18 @@ impl Theme {
         rgba(0x23232dff).into()
     }
 
+    pub fn skeleton_surface() -> Hsla {
+        rgba(0x22222eff).into()
+    }
+
+    pub fn skeleton_bar() -> Hsla {
+        rgba(0x2a2a39ff).into()
+    }
+
+    pub fn skeleton_reflect() -> Hsla {
+        rgba(0x1b1b24ff).into()
+    }
+
     pub fn success() -> Hsla {
         rgba(0x10b981ff).into()
     }

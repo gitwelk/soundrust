@@ -1,12 +1,13 @@
 use crate::models::{
-    AuthMode, AuthStatus, PagedResult, Playlist, Track, Transcoding, UserSummary, WaveformData,
+    AuthMode, AuthStatus, Comment, LibrarySnapshot, PagedResult, Playlist, ResolvedResource,
+    SearchAllResult, Track, Transcoding, UserProfile, UserSummary, WaveformData,
 };
 use crate::oauth::{self, OAuthTokenSet};
 use anyhow::{Context, Result, anyhow};
 use regex::Regex;
 use reqwest::Method;
-use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT};
-use serde_json::Value;
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT};
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::{RwLock, oneshot};
@@ -35,6 +36,16 @@ struct ClientState {
 
 fn clean_opt(val: Option<String>) -> Option<String> {
     val.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+pub fn looks_like_soundcloud_url(input: &str) -> bool {
+    let s = input.trim().to_ascii_lowercase();
+    s.starts_with("https://soundcloud.com/")
+        || s.starts_with("http://soundcloud.com/")
+        || s.starts_with("https://www.soundcloud.com/")
+        || s.starts_with("https://m.soundcloud.com/")
+        || s.starts_with("https://on.soundcloud.com/")
+        || s.starts_with("soundcloud.com/")
 }
 
 impl SoundCloudClient {
@@ -254,7 +265,13 @@ impl SoundCloudClient {
         Err(anyhow!("Could not extract client_id from SoundCloud web assets"))
     }
 
-    async fn send_request(&self, method: Method, url: &str, send_auth: bool) -> Result<reqwest::Response> {
+    async fn send_request(
+        &self,
+        method: Method,
+        url: &str,
+        send_auth: bool,
+        body: Option<&Value>,
+    ) -> Result<reqwest::Response> {
         if send_auth {
             self.maybe_refresh_before_request().await;
         }
@@ -267,38 +284,93 @@ impl SoundCloudClient {
         if let Some(tok) = token {
             req = req.header(AUTHORIZATION, format!("OAuth {tok}"));
         }
+        if let Some(json_body) = body {
+            req = req
+                .header(CONTENT_TYPE, "application/json")
+                .body(serde_json::to_vec(json_body)?);
+        }
         Ok(req.send().await?)
     }
 
-    async fn get_json_with_retry(&self, url: &str, is_v2: bool, send_auth: bool) -> Result<Value> {
-        let resp = self.send_request(Method::GET, url, send_auth).await?;
+    async fn request_with_retry(
+        &self,
+        method: Method,
+        url: &str,
+        is_v2: bool,
+        send_auth: bool,
+        body: Option<&Value>,
+    ) -> Result<reqwest::Response> {
+        let resp = self
+            .send_request(method.clone(), url, send_auth, body)
+            .await?;
         let status = resp.status();
         if status.is_success() {
-            return Ok(resp.json::<Value>().await?);
+            return Ok(resp);
         }
 
-        if status.as_u16() == 401 && !is_v2 && send_auth && self.try_refresh_official_token().await.is_ok() {
-            let retry = self.send_request(Method::GET, url, true).await?;
-            let rstatus = retry.status();
-            if rstatus.is_success() {
-                return Ok(retry.json::<Value>().await?);
+        if status.as_u16() == 401
+            && !is_v2
+            && send_auth
+            && self.try_refresh_official_token().await.is_ok()
+        {
+            let retry = self.send_request(method, url, true, body).await?;
+            if retry.status().is_success() {
+                return Ok(retry);
             }
-            return Err(anyhow!("SoundCloud API HTTP {rstatus}"));
+            return Err(anyhow!("SoundCloud API HTTP {}", retry.status()));
         }
 
         if is_v2 && matches!(status.as_u16(), 401 | 403) && url.contains("client_id=") {
             if let Ok(new_cid) = self.refresh_client_id().await {
                 let updated_url = replace_query_param(url, "client_id", &new_cid);
-                let retry = self.send_request(Method::GET, &updated_url, send_auth).await?;
-                let rstatus = retry.status();
-                if rstatus.is_success() {
-                    return Ok(retry.json::<Value>().await?);
+                let retry = self
+                    .send_request(method, &updated_url, send_auth, body)
+                    .await?;
+                if retry.status().is_success() {
+                    return Ok(retry);
                 }
-                return Err(anyhow!("SoundCloud API HTTP {rstatus}"));
+                return Err(anyhow!("SoundCloud API HTTP {}", retry.status()));
             }
         }
 
         Err(anyhow!("SoundCloud API HTTP {status}"))
+    }
+
+    async fn get_json_with_retry(&self, url: &str, is_v2: bool, send_auth: bool) -> Result<Value> {
+        let resp = self
+            .request_with_retry(Method::GET, url, is_v2, send_auth, None)
+            .await?;
+        Ok(resp.json::<Value>().await?)
+    }
+
+    async fn send_json_with_retry(
+        &self,
+        method: Method,
+        url: &str,
+        is_v2: bool,
+        send_auth: bool,
+        body: Option<&Value>,
+    ) -> Result<Value> {
+        let resp = self
+            .request_with_retry(method, url, is_v2, send_auth, body)
+            .await?;
+        let text = resp.text().await.unwrap_or_default();
+        if text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+
+    async fn resolve_v2_me_id(&self, user_id: Option<u64>) -> Result<u64> {
+        if let Some(uid) = user_id {
+            return Ok(uid);
+        }
+        let cid = self.ensure_client_id().await?;
+        let url = format!("{API_V2}/me?client_id={}", urlencoding::encode(&cid));
+        let json = self.get_json_with_retry(&url, true, true).await?;
+        json.get("id")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| anyhow!("Could not determine SoundCloud user ID"))
     }
 
     pub async fn auth_status(&self) -> AuthStatus {
@@ -314,10 +386,11 @@ impl SoundCloudClient {
                 auth_mode: AuthMode::None,
                 user_id: None,
                 username: None,
+                avatar_url: None,
                 mode_label: if has_cid {
                     "Guest · API ready".to_string()
                 } else {
-                    "Preview mode".to_string()
+                    "Connecting...".to_string()
                 },
             };
         }
@@ -331,6 +404,7 @@ impl SoundCloudClient {
                     auth_mode: AuthMode::OfficialOAuth21,
                     user_id: json.get("id").and_then(Value::as_u64),
                     username: json.get("username").and_then(Value::as_str).map(String::from),
+                    avatar_url: json.get("avatar_url").and_then(Value::as_str).map(String::from),
                     mode_label: "OAuth 2.1".to_string(),
                 },
                 Err(err) => AuthStatus {
@@ -339,6 +413,7 @@ impl SoundCloudClient {
                     auth_mode: AuthMode::OfficialOAuth21,
                     user_id: None,
                     username: None,
+                    avatar_url: None,
                     mode_label: format!("OAuth error: {err}"),
                 },
             };
@@ -353,6 +428,7 @@ impl SoundCloudClient {
                     auth_mode: AuthMode::ApiV2Token,
                     user_id: None,
                     username: None,
+                    avatar_url: None,
                     mode_label: "Offline · Token saved".to_string(),
                 };
             }
@@ -366,6 +442,7 @@ impl SoundCloudClient {
                 auth_mode: AuthMode::ApiV2Token,
                 user_id: json.get("id").and_then(Value::as_u64),
                 username: json.get("username").and_then(Value::as_str).map(String::from),
+                avatar_url: json.get("avatar_url").and_then(Value::as_str).map(String::from),
                 mode_label: "Connected".to_string(),
             },
             Err(_) => AuthStatus {
@@ -374,172 +451,1015 @@ impl SoundCloudClient {
                 auth_mode: AuthMode::ApiV2Token,
                 user_id: None,
                 username: None,
+                avatar_url: None,
                 mode_label: "Token rejected".to_string(),
             },
         }
     }
 
-    pub async fn fetch_charts(&self, limit: usize) -> Result<Vec<Track>> {
-        if self.auth_mode().await == AuthMode::OfficialOAuth21 {
+    pub async fn fetch_library_snapshot(&self, user_id: Option<u64>) -> LibrarySnapshot {
+        let mode = self.auth_mode().await;
+        if mode == AuthMode::None {
+            return LibrarySnapshot::default();
+        }
+        let mut snap = LibrarySnapshot::default();
+        if mode == AuthMode::ApiV2Token {
+            let Ok(cid) = self.ensure_client_id().await else {
+                return snap;
+            };
+            let enc = urlencoding::encode(&cid);
+            snap.liked_track_ids = self
+                .fetch_id_list(&format!("{API_V2}/me/track_likes/ids?limit=5000&client_id={enc}"), true)
+                .await;
+            snap.liked_playlist_ids = self
+                .fetch_id_list(&format!("{API_V2}/me/playlist_likes/ids?limit=2000&client_id={enc}"), true)
+                .await;
+            snap.following_ids = self
+                .fetch_id_list(&format!("{API_V2}/me/followings/ids?limit=5000&client_id={enc}"), true)
+                .await;
+            snap.reposted_track_ids = self
+                .fetch_id_list(&format!("{API_V2}/me/track_reposts/ids?limit=5000&client_id={enc}"), true)
+                .await;
+            snap.reposted_playlist_ids = self
+                .fetch_id_list(&format!("{API_V2}/me/playlist_reposts/ids?limit=2000&client_id={enc}"), true)
+                .await;
+            if snap.liked_track_ids.is_empty()
+                && let Ok(uid) = self.resolve_v2_me_id(user_id).await
+                && let Ok(page) = self.fetch_likes_page(Some(uid), None, 200).await
+            {
+                snap.liked_track_ids = page.items.into_iter().map(|t| t.id).collect();
+            }
+        } else {
+            if let Ok(json) = self
+                .get_json_with_retry(&format!("{API_OFFICIAL}/me/likes/tracks?limit=200&linked_partitioning=true"), false, true)
+                .await
+            {
+                snap.liked_track_ids = extract_track_collection(&json).into_iter().map(|t| t.id).collect();
+            }
+            if let Ok(json) = self
+                .get_json_with_retry(&format!("{API_OFFICIAL}/me/likes/playlists?limit=200&linked_partitioning=true"), false, true)
+                .await
+            {
+                snap.liked_playlist_ids = extract_playlist_collection(&json).into_iter().map(|p| p.id).collect();
+            }
+            if let Ok(json) = self
+                .get_json_with_retry(&format!("{API_OFFICIAL}/me/followings?limit=200&linked_partitioning=true"), false, true)
+                .await
+            {
+                snap.following_ids = extract_user_collection(&json).into_iter().map(|u| u.id).collect();
+            }
+        }
+        snap
+    }
+
+    async fn fetch_id_list(&self, first_url: &str, is_v2: bool) -> Vec<u64> {
+        let mut ids = Vec::new();
+        let mut next = Some(first_url.to_string());
+        let mut pages = 0;
+        while let Some(url) = next.take() {
+            if pages >= 6 {
+                break;
+            }
+            pages += 1;
+            let url_with_cid = if is_v2 {
+                match self.state.read().await.client_id.clone() {
+                    Some(cid) => ensure_query_param(&url, "client_id", &cid),
+                    None => url,
+                }
+            } else {
+                url
+            };
+            let Ok(json) = self.get_json_with_retry(&url_with_cid, is_v2, true).await else {
+                break;
+            };
+            if let Some(arr) = json.get("collection").and_then(Value::as_array) {
+                ids.extend(arr.iter().filter_map(Value::as_u64));
+            } else if let Some(arr) = json.as_array() {
+                ids.extend(arr.iter().filter_map(Value::as_u64));
+                break;
+            }
+            next = json.get("next_href").and_then(Value::as_str).map(String::from);
+        }
+        ids
+    }
+
+    pub async fn fetch_charts_page(
+        &self,
+        genre_urn: &str,
+        kind: &str,
+        next_href: Option<&str>,
+        limit: usize,
+    ) -> Result<PagedResult<Track>> {
+        if self.auth_mode().await == AuthMode::OfficialOAuth21 && next_href.is_none() {
             let url = format!("{API_OFFICIAL}/tracks?limit={limit}&linked_partitioning=true");
             if let Ok(json) = self.get_json_with_retry(&url, false, true).await {
-                if let Some(collection) = json.get("collection").and_then(Value::as_array) {
-                    let tracks: Vec<Track> = collection.iter().filter_map(parse_track).collect();
-                    if !tracks.is_empty() {
-                        return Ok(tracks);
-                    }
+                let items = extract_track_collection(&json);
+                if !items.is_empty() {
+                    return Ok(PagedResult {
+                        items,
+                        next_href: json.get("next_href").and_then(Value::as_str).map(String::from),
+                    });
                 }
             }
         }
 
         let cid = self.ensure_client_id().await?;
-        let url = format!(
-            "{API_V2}/charts?kind=top&genre=soundcloud%3Agenres%3Aall-music&limit={limit}&client_id={}",
-            urlencoding::encode(&cid)
-        );
-        match self.get_json_with_retry(&url, true, false).await {
-            Ok(json) => {
-                let tracks: Vec<Track> = json
-                    .get("collection")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|item| item.get("track").or(Some(item)).and_then(parse_track))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if !tracks.is_empty() {
-                    return Ok(tracks);
-                }
-            }
-            Err(_) => {}
-        }
-
-        self.search_tracks("electronic", limit).await
-    }
-
-    pub async fn fetch_stream(&self, limit: usize) -> Result<Vec<Track>> {
-        let mode = self.auth_mode().await;
-        match mode {
-            AuthMode::OfficialOAuth21 => {
-                let candidates = [
-                    format!("{API_OFFICIAL}/me/feed/tracks?limit={limit}&linked_partitioning=true"),
-                    format!("{API_OFFICIAL}/me/activities/tracks?limit={limit}&linked_partitioning=true"),
-                ];
-                for url in candidates {
-                    if let Ok(json) = self.get_json_with_retry(&url, false, true).await {
-                        if let Some(arr) = json.get("collection").and_then(Value::as_array) {
-                            let tracks: Vec<Track> = arr
-                                .iter()
-                                .filter_map(|item| {
-                                    item.get("origin")
-                                        .or_else(|| item.get("track"))
-                                        .or(Some(item))
-                                        .and_then(parse_track)
-                                })
-                                .collect();
-                            if !tracks.is_empty() {
-                                return Ok(tracks);
-                            }
-                        }
-                    }
-                }
-                self.fetch_charts(limit).await
-            }
-            AuthMode::ApiV2Token => {
-                let cid = self.ensure_client_id().await?;
-                let url = format!("{API_V2}/stream?limit={limit}&client_id={}", urlencoding::encode(&cid));
-                let json = self.get_json_with_retry(&url, true, true).await?;
-                let tracks = json
-                    .get("collection")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|item| item.get("track").and_then(parse_track))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                Ok(tracks)
-            }
-            AuthMode::None => self.fetch_charts(limit).await,
-        }
-    }
-
-    pub async fn search_tracks(&self, query: &str, limit: usize) -> Result<Vec<Track>> {
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        if self.auth_mode().await == AuthMode::OfficialOAuth21 {
-            let url = format!(
-                "{API_OFFICIAL}/tracks?q={}&limit={limit}&linked_partitioning=true",
-                urlencoding::encode(trimmed)
-            );
-            let json = self.get_json_with_retry(&url, false, true).await?;
-            let items = json
-                .get("collection")
-                .and_then(Value::as_array)
-                .or_else(|| json.as_array());
-            return Ok(items
-                .map(|arr| arr.iter().filter_map(parse_track).collect())
-                .unwrap_or_default());
-        }
-
-        let cid = self.ensure_client_id().await?;
-        let url = format!(
-            "{API_V2}/search/tracks?q={}&limit={limit}&client_id={}",
-            urlencoding::encode(trimmed),
-            urlencoding::encode(&cid)
-        );
-        let json = self.get_json_with_retry(&url, true, false).await?;
-        let Some(collection) = json.get("collection").and_then(Value::as_array) else {
-            return Ok(Vec::new());
+        let url = match next_href {
+            Some(next) => ensure_query_param(next, "client_id", &cid),
+            None => format!(
+                "{API_V2}/charts?kind={}&genre={}&limit={limit}&client_id={}",
+                urlencoding::encode(kind),
+                urlencoding::encode(genre_urn),
+                urlencoding::encode(&cid)
+            ),
         };
-        Ok(collection.iter().filter_map(parse_track).collect())
+        let send_auth = self.auth_mode().await == AuthMode::ApiV2Token;
+        match self.get_json_with_retry(&url, true, send_auth).await {
+            Ok(json) => {
+                let items = extract_track_collection(&json);
+                if !items.is_empty() || next_href.is_some() {
+                    return Ok(PagedResult {
+                        items,
+                        next_href: json.get("next_href").and_then(Value::as_str).map(String::from),
+                    });
+                }
+            }
+            Err(_) if next_href.is_none() => {}
+            Err(e) => return Err(e),
+        }
+
+        let fallback_q = genre_urn
+            .rsplit(':')
+            .next()
+            .filter(|g| *g != "all-music")
+            .unwrap_or("electronic");
+        self.search_tracks_page(fallback_q, None, limit).await
     }
 
-    pub async fn fetch_likes_page(
+    pub async fn fetch_stream_page(
         &self,
         next_href: Option<&str>,
         limit: usize,
     ) -> Result<PagedResult<Track>> {
         let mode = self.auth_mode().await;
+        match mode {
+            AuthMode::OfficialOAuth21 => {
+                let candidates = match next_href {
+                    Some(next) => vec![next.to_string()],
+                    None => vec![
+                        format!("{API_OFFICIAL}/me/feed/tracks?limit={limit}&linked_partitioning=true"),
+                        format!("{API_OFFICIAL}/me/activities/tracks?limit={limit}&linked_partitioning=true"),
+                    ],
+                };
+                for url in candidates {
+                    if let Ok(json) = self.get_json_with_retry(&url, false, true).await {
+                        let items = extract_stream_tracks(&json);
+                        if !items.is_empty() || next_href.is_some() {
+                            return Ok(PagedResult {
+                                items,
+                                next_href: json.get("next_href").and_then(Value::as_str).map(String::from),
+                            });
+                        }
+                    }
+                }
+                self.fetch_charts_page("soundcloud:genres:all-music", "top", None, limit)
+                    .await
+            }
+            AuthMode::ApiV2Token => {
+                let cid = self.ensure_client_id().await?;
+                let url = match next_href {
+                    Some(next) => ensure_query_param(next, "client_id", &cid),
+                    None => format!(
+                        "{API_V2}/stream?limit={limit}&client_id={}",
+                        urlencoding::encode(&cid)
+                    ),
+                };
+                let json = self.get_json_with_retry(&url, true, true).await?;
+                Ok(PagedResult {
+                    items: extract_stream_tracks(&json),
+                    next_href: json.get("next_href").and_then(Value::as_str).map(String::from),
+                })
+            }
+            AuthMode::None => {
+                self.fetch_charts_page("soundcloud:genres:all-music", "top", next_href, limit)
+                    .await
+            }
+        }
+    }
+
+    pub async fn fetch_play_history(&self, limit: usize) -> Result<Vec<Track>> {
+        let mode = self.auth_mode().await;
+        if mode != AuthMode::ApiV2Token {
+            return Err(anyhow!("SoundCloud play history requires browser session sign-in"));
+        }
+        let cid = self.ensure_client_id().await?;
+        let url = format!(
+            "{API_V2}/me/play-history/tracks?limit={limit}&client_id={}",
+            urlencoding::encode(&cid)
+        );
+        let json = self.get_json_with_retry(&url, true, true).await?;
+        Ok(extract_track_collection(&json))
+    }
+
+    pub async fn search_all(&self, query: &str, limit: usize) -> Result<SearchAllResult> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(SearchAllResult::default());
+        }
+
+        if self.auth_mode().await == AuthMode::OfficialOAuth21 {
+            let (tracks_res, users_res, playlists_res) = tokio::join!(
+                self.search_tracks_page(trimmed, None, limit),
+                self.search_users_page(trimmed, None, 12),
+                self.search_playlists_page(trimmed, None, 12),
+            );
+            let playlists = playlists_res.map(|p| p.items).unwrap_or_default();
+            let (albums, sets): (Vec<_>, Vec<_>) = playlists.into_iter().partition(|p| p.is_album);
+            return Ok(SearchAllResult {
+                tracks: tracks_res.map(|p| p.items).unwrap_or_default(),
+                users: users_res.map(|p| p.items).unwrap_or_default(),
+                playlists: sets,
+                albums,
+            });
+        }
+
+        let cid = self.ensure_client_id().await?;
+        let url = format!(
+            "{API_V2}/search?q={}&limit={limit}&client_id={}",
+            urlencoding::encode(trimmed),
+            urlencoding::encode(&cid)
+        );
+        let send_auth = self.auth_mode().await == AuthMode::ApiV2Token;
+        if let Ok(json) = self.get_json_with_retry(&url, true, send_auth).await
+            && let Some(arr) = json.get("collection").and_then(Value::as_array)
+        {
+            let mut result = SearchAllResult::default();
+            for item in arr {
+                let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
+                match kind {
+                    "user" => result.users.push(parse_user(item)),
+                    "playlist" => {
+                        if let Some(pl) = parse_playlist(item) {
+                            if pl.is_album {
+                                result.albums.push(pl);
+                            } else {
+                                result.playlists.push(pl);
+                            }
+                        }
+                    }
+                    "track" => {
+                        if let Some(tr) = parse_track(item) {
+                            result.tracks.push(tr);
+                        }
+                    }
+                    _ => {
+                        if item.get("username").is_some() && item.get("title").is_none() {
+                            result.users.push(parse_user(item));
+                        } else if let Some(tr) = parse_track(item) {
+                            result.tracks.push(tr);
+                        }
+                    }
+                }
+            }
+            if !result.tracks.is_empty()
+                || !result.users.is_empty()
+                || !result.playlists.is_empty()
+                || !result.albums.is_empty()
+            {
+                return Ok(result);
+            }
+        }
+
+        let (tracks_res, users_res, playlists_res, albums_res) = tokio::join!(
+            self.search_tracks_page(trimmed, None, limit),
+            self.search_users_page(trimmed, None, 12),
+            self.search_playlists_page(trimmed, None, 12),
+            self.search_albums_page(trimmed, None, 12),
+        );
+        Ok(SearchAllResult {
+            tracks: tracks_res.map(|p| p.items).unwrap_or_default(),
+            users: users_res.map(|p| p.items).unwrap_or_default(),
+            playlists: playlists_res.map(|p| p.items).unwrap_or_default(),
+            albums: albums_res.map(|p| p.items).unwrap_or_default(),
+        })
+    }
+
+    pub async fn search_tracks_page(
+        &self,
+        query: &str,
+        next_href: Option<&str>,
+        limit: usize,
+    ) -> Result<PagedResult<Track>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() && next_href.is_none() {
+            return Ok(PagedResult::default());
+        }
+
+        if self.auth_mode().await == AuthMode::OfficialOAuth21 {
+            let url = match next_href {
+                Some(next) => next.to_string(),
+                None => format!(
+                    "{API_OFFICIAL}/tracks?q={}&limit={limit}&linked_partitioning=true",
+                    urlencoding::encode(trimmed)
+                ),
+            };
+            let json = self.get_json_with_retry(&url, false, true).await?;
+            return Ok(PagedResult {
+                items: extract_track_collection(&json),
+                next_href: json.get("next_href").and_then(Value::as_str).map(String::from),
+            });
+        }
+
+        let cid = self.ensure_client_id().await?;
+        let url = match next_href {
+            Some(next) => ensure_query_param(next, "client_id", &cid),
+            None => format!(
+                "{API_V2}/search/tracks?q={}&limit={limit}&client_id={}",
+                urlencoding::encode(trimmed),
+                urlencoding::encode(&cid)
+            ),
+        };
+        let send_auth = self.auth_mode().await == AuthMode::ApiV2Token;
+        let json = self.get_json_with_retry(&url, true, send_auth).await?;
+        Ok(PagedResult {
+            items: extract_track_collection(&json),
+            next_href: json.get("next_href").and_then(Value::as_str).map(String::from),
+        })
+    }
+
+    pub async fn search_users_page(
+        &self,
+        query: &str,
+        next_href: Option<&str>,
+        limit: usize,
+    ) -> Result<PagedResult<UserSummary>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() && next_href.is_none() {
+            return Ok(PagedResult::default());
+        }
+
+        if self.auth_mode().await == AuthMode::OfficialOAuth21 {
+            let url = match next_href {
+                Some(next) => next.to_string(),
+                None => format!(
+                    "{API_OFFICIAL}/users?q={}&limit={limit}&linked_partitioning=true",
+                    urlencoding::encode(trimmed)
+                ),
+            };
+            let json = self.get_json_with_retry(&url, false, true).await?;
+            return Ok(PagedResult {
+                items: extract_user_collection(&json),
+                next_href: json.get("next_href").and_then(Value::as_str).map(String::from),
+            });
+        }
+
+        let cid = self.ensure_client_id().await?;
+        let url = match next_href {
+            Some(next) => ensure_query_param(next, "client_id", &cid),
+            None => format!(
+                "{API_V2}/search/users?q={}&limit={limit}&client_id={}",
+                urlencoding::encode(trimmed),
+                urlencoding::encode(&cid)
+            ),
+        };
+        let send_auth = self.auth_mode().await == AuthMode::ApiV2Token;
+        let json = self.get_json_with_retry(&url, true, send_auth).await?;
+        Ok(PagedResult {
+            items: extract_user_collection(&json),
+            next_href: json.get("next_href").and_then(Value::as_str).map(String::from),
+        })
+    }
+
+    pub async fn search_playlists_page(
+        &self,
+        query: &str,
+        next_href: Option<&str>,
+        limit: usize,
+    ) -> Result<PagedResult<Playlist>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() && next_href.is_none() {
+            return Ok(PagedResult::default());
+        }
+
+        if self.auth_mode().await == AuthMode::OfficialOAuth21 {
+            let url = match next_href {
+                Some(next) => next.to_string(),
+                None => format!(
+                    "{API_OFFICIAL}/playlists?q={}&limit={limit}&linked_partitioning=true",
+                    urlencoding::encode(trimmed)
+                ),
+            };
+            let json = self.get_json_with_retry(&url, false, true).await?;
+            return Ok(PagedResult {
+                items: extract_playlist_collection(&json),
+                next_href: json.get("next_href").and_then(Value::as_str).map(String::from),
+            });
+        }
+
+        let cid = self.ensure_client_id().await?;
+        let url = match next_href {
+            Some(next) => ensure_query_param(next, "client_id", &cid),
+            None => format!(
+                "{API_V2}/search/playlists_without_albums?q={}&limit={limit}&client_id={}",
+                urlencoding::encode(trimmed),
+                urlencoding::encode(&cid)
+            ),
+        };
+        let send_auth = self.auth_mode().await == AuthMode::ApiV2Token;
+        let json = self.get_json_with_retry(&url, true, send_auth).await?;
+        Ok(PagedResult {
+            items: extract_playlist_collection(&json),
+            next_href: json.get("next_href").and_then(Value::as_str).map(String::from),
+        })
+    }
+
+    pub async fn search_albums_page(
+        &self,
+        query: &str,
+        next_href: Option<&str>,
+        limit: usize,
+    ) -> Result<PagedResult<Playlist>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() && next_href.is_none() {
+            return Ok(PagedResult::default());
+        }
+
+        if self.auth_mode().await == AuthMode::OfficialOAuth21 {
+            let mut page = self.search_playlists_page(trimmed, next_href, limit).await?;
+            page.items.retain(|p| p.is_album);
+            return Ok(page);
+        }
+
+        let cid = self.ensure_client_id().await?;
+        let url = match next_href {
+            Some(next) => ensure_query_param(next, "client_id", &cid),
+            None => format!(
+                "{API_V2}/search/albums?q={}&limit={limit}&client_id={}",
+                urlencoding::encode(trimmed),
+                urlencoding::encode(&cid)
+            ),
+        };
+        let send_auth = self.auth_mode().await == AuthMode::ApiV2Token;
+        let json = self.get_json_with_retry(&url, true, send_auth).await?;
+        Ok(PagedResult {
+            items: extract_playlist_collection(&json),
+            next_href: json.get("next_href").and_then(Value::as_str).map(String::from),
+        })
+    }
+
+    pub async fn resolve_url(&self, raw_url: &str) -> Result<ResolvedResource> {
+        let trimmed = raw_url.trim();
+        let full_url = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            trimmed.to_string()
+        } else {
+            format!("https://{trimmed}")
+        };
+
+        let mode = self.auth_mode().await;
+        let json = if mode == AuthMode::OfficialOAuth21 {
+            let url = format!(
+                "{API_OFFICIAL}/resolve?url={}",
+                urlencoding::encode(&full_url)
+            );
+            self.get_json_with_retry(&url, false, true).await?
+        } else {
+            let cid = self.ensure_client_id().await?;
+            let url = format!(
+                "{API_V2}/resolve?url={}&client_id={}",
+                urlencoding::encode(&full_url),
+                urlencoding::encode(&cid)
+            );
+            let send_auth = mode == AuthMode::ApiV2Token;
+            self.get_json_with_retry(&url, true, send_auth).await?
+        };
+
+        let kind = json.get("kind").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "user" => Ok(ResolvedResource::User(parse_user_profile(&json))),
+            "playlist" => parse_playlist(&json)
+                .map(ResolvedResource::Playlist)
+                .ok_or_else(|| anyhow!("Could not parse playlist from URL")),
+            "track" => parse_track(&json)
+                .map(ResolvedResource::Track)
+                .ok_or_else(|| anyhow!("Could not parse track from URL")),
+            _ => {
+                if let Some(tr) = parse_track(&json) {
+                    Ok(ResolvedResource::Track(tr))
+                } else if let Some(pl) = parse_playlist(&json) {
+                    Ok(ResolvedResource::Playlist(pl))
+                } else if json.get("username").is_some() {
+                    Ok(ResolvedResource::User(parse_user_profile(&json)))
+                } else {
+                    Err(anyhow!("Unsupported SoundCloud URL"))
+                }
+            }
+        }
+    }
+
+    pub async fn fetch_user_profile(&self, user_id: u64) -> Result<UserProfile> {
+        let mode = self.auth_mode().await;
+        if mode == AuthMode::OfficialOAuth21 {
+            let url = format!("{API_OFFICIAL}/users/{user_id}");
+            let json = self.get_json_with_retry(&url, false, true).await?;
+            return Ok(parse_user_profile(&json));
+        }
+
+        let cid = self.ensure_client_id().await?;
+        let url = format!(
+            "{API_V2}/users/{user_id}?client_id={}",
+            urlencoding::encode(&cid)
+        );
+        let send_auth = mode == AuthMode::ApiV2Token;
+        let json = self.get_json_with_retry(&url, true, send_auth).await?;
+        Ok(parse_user_profile(&json))
+    }
+
+    pub async fn fetch_user_tracks_page(
+        &self,
+        user_id: u64,
+        next_href: Option<&str>,
+        limit: usize,
+    ) -> Result<PagedResult<Track>> {
+        let mode = self.auth_mode().await;
+        if mode == AuthMode::OfficialOAuth21 {
+            let url = match next_href {
+                Some(next) => next.to_string(),
+                None => format!(
+                    "{API_OFFICIAL}/users/{user_id}/tracks?limit={limit}&linked_partitioning=true"
+                ),
+            };
+            let json = self.get_json_with_retry(&url, false, true).await?;
+            return Ok(PagedResult {
+                items: extract_track_collection(&json),
+                next_href: json.get("next_href").and_then(Value::as_str).map(String::from),
+            });
+        }
+
+        let cid = self.ensure_client_id().await?;
+        let url = match next_href {
+            Some(next) => ensure_query_param(next, "client_id", &cid),
+            None => format!(
+                "{API_V2}/users/{user_id}/tracks?limit={limit}&client_id={}",
+                urlencoding::encode(&cid)
+            ),
+        };
+        let send_auth = mode == AuthMode::ApiV2Token;
+        let json = self.get_json_with_retry(&url, true, send_auth).await?;
+        Ok(PagedResult {
+            items: extract_track_collection(&json),
+            next_href: json.get("next_href").and_then(Value::as_str).map(String::from),
+        })
+    }
+
+    pub async fn fetch_user_top_tracks_page(
+        &self,
+        user_id: u64,
+        next_href: Option<&str>,
+        limit: usize,
+    ) -> Result<PagedResult<Track>> {
+        let mode = self.auth_mode().await;
+        if mode == AuthMode::OfficialOAuth21 {
+            let mut page = self
+                .fetch_user_tracks_page(user_id, next_href, limit)
+                .await?;
+            page.items.sort_by(|a, b| b.playback_count.cmp(&a.playback_count));
+            return Ok(page);
+        }
+
+        let cid = self.ensure_client_id().await?;
+        let url = match next_href {
+            Some(next) => ensure_query_param(next, "client_id", &cid),
+            None => format!(
+                "{API_V2}/users/{user_id}/toptracks?limit={limit}&client_id={}",
+                urlencoding::encode(&cid)
+            ),
+        };
+        let send_auth = mode == AuthMode::ApiV2Token;
+        match self.get_json_with_retry(&url, true, send_auth).await {
+            Ok(json) => Ok(PagedResult {
+                items: extract_track_collection(&json),
+                next_href: json.get("next_href").and_then(Value::as_str).map(String::from),
+            }),
+            Err(_) if next_href.is_none() => {
+                let mut page = self.fetch_user_tracks_page(user_id, None, limit).await?;
+                page.items.sort_by(|a, b| b.playback_count.cmp(&a.playback_count));
+                Ok(page)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn fetch_user_playlists_page(
+        &self,
+        user_id: u64,
+        next_href: Option<&str>,
+        limit: usize,
+    ) -> Result<PagedResult<Playlist>> {
+        let mode = self.auth_mode().await;
+        if mode == AuthMode::OfficialOAuth21 {
+            let url = match next_href {
+                Some(next) => next.to_string(),
+                None => format!(
+                    "{API_OFFICIAL}/users/{user_id}/playlists?limit={limit}&linked_partitioning=true"
+                ),
+            };
+            let json = self.get_json_with_retry(&url, false, true).await?;
+            return Ok(PagedResult {
+                items: extract_playlist_collection(&json),
+                next_href: json.get("next_href").and_then(Value::as_str).map(String::from),
+            });
+        }
+
+        let cid = self.ensure_client_id().await?;
+        let send_auth = mode == AuthMode::ApiV2Token;
+        if let Some(next) = next_href {
+            let url = ensure_query_param(next, "client_id", &cid);
+            let json = self.get_json_with_retry(&url, true, send_auth).await?;
+            return Ok(PagedResult {
+                items: extract_playlist_collection(&json),
+                next_href: json.get("next_href").and_then(Value::as_str).map(String::from),
+            });
+        }
+
+        let candidates = [
+            format!(
+                "{API_V2}/users/{user_id}/playlists_without_albums?limit={limit}&client_id={}",
+                urlencoding::encode(&cid)
+            ),
+            format!(
+                "{API_V2}/users/{user_id}/playlists?limit={limit}&client_id={}",
+                urlencoding::encode(&cid)
+            ),
+        ];
+        let mut last_err = None;
+        for url in candidates {
+            match self.get_json_with_retry(&url, true, send_auth).await {
+                Ok(json) => {
+                    return Ok(PagedResult {
+                        items: extract_playlist_collection(&json),
+                        next_href: json.get("next_href").and_then(Value::as_str).map(String::from),
+                    });
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("Failed to load artist playlists")))
+    }
+
+    pub async fn fetch_user_albums_page(
+        &self,
+        user_id: u64,
+        next_href: Option<&str>,
+        limit: usize,
+    ) -> Result<PagedResult<Playlist>> {
+        let mode = self.auth_mode().await;
+        if mode == AuthMode::OfficialOAuth21 {
+            let mut page = self
+                .fetch_user_playlists_page(user_id, next_href, limit)
+                .await?;
+            page.items.retain(|p| p.is_album);
+            return Ok(page);
+        }
+
+        let cid = self.ensure_client_id().await?;
+        let send_auth = mode == AuthMode::ApiV2Token;
+        let url = match next_href {
+            Some(next) => ensure_query_param(next, "client_id", &cid),
+            None => format!(
+                "{API_V2}/users/{user_id}/albums?limit={limit}&client_id={}",
+                urlencoding::encode(&cid)
+            ),
+        };
+        let json = self.get_json_with_retry(&url, true, send_auth).await?;
+        Ok(PagedResult {
+            items: extract_playlist_collection(&json),
+            next_href: json.get("next_href").and_then(Value::as_str).map(String::from),
+        })
+    }
+
+    pub async fn fetch_user_reposts_page(
+        &self,
+        user_id: u64,
+        next_href: Option<&str>,
+        limit: usize,
+    ) -> Result<PagedResult<Track>> {
+        let mode = self.auth_mode().await;
+        if mode == AuthMode::OfficialOAuth21 {
+            return Ok(PagedResult::default());
+        }
+
+        let cid = self.ensure_client_id().await?;
+        let send_auth = mode == AuthMode::ApiV2Token;
+        if let Some(next) = next_href {
+            let url = ensure_query_param(next, "client_id", &cid);
+            let json = self.get_json_with_retry(&url, true, send_auth).await?;
+            return Ok(PagedResult {
+                items: extract_stream_tracks(&json),
+                next_href: json.get("next_href").and_then(Value::as_str).map(String::from),
+            });
+        }
+
+        let candidates = [
+            format!(
+                "{API_V2}/stream/users/{user_id}/reposts?limit={limit}&client_id={}",
+                urlencoding::encode(&cid)
+            ),
+            format!(
+                "{API_V2}/users/{user_id}/track_reposts?limit={limit}&client_id={}",
+                urlencoding::encode(&cid)
+            ),
+            format!(
+                "{API_V2}/stream/users/{user_id}?limit={limit}&client_id={}",
+                urlencoding::encode(&cid)
+            ),
+        ];
+        let mut last_err = None;
+        for url in candidates {
+            match self.get_json_with_retry(&url, true, send_auth).await {
+                Ok(json) => {
+                    return Ok(PagedResult {
+                        items: extract_stream_tracks(&json),
+                        next_href: json.get("next_href").and_then(Value::as_str).map(String::from),
+                    });
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("Failed to load reposts")))
+    }
+
+    pub async fn fetch_user_followings_page(
+        &self,
+        user_id: u64,
+        next_href: Option<&str>,
+        limit: usize,
+    ) -> Result<PagedResult<UserSummary>> {
+        let mode = self.auth_mode().await;
+        if mode == AuthMode::OfficialOAuth21 {
+            let url = match next_href {
+                Some(next) => next.to_string(),
+                None => format!(
+                    "{API_OFFICIAL}/users/{user_id}/followings?limit={limit}&linked_partitioning=true"
+                ),
+            };
+            let json = self.get_json_with_retry(&url, false, true).await?;
+            return Ok(PagedResult {
+                items: extract_user_collection(&json),
+                next_href: json.get("next_href").and_then(Value::as_str).map(String::from),
+            });
+        }
+
+        let cid = self.ensure_client_id().await?;
+        let url = match next_href {
+            Some(next) => ensure_query_param(next, "client_id", &cid),
+            None => format!(
+                "{API_V2}/users/{user_id}/followings?limit={limit}&client_id={}",
+                urlencoding::encode(&cid)
+            ),
+        };
+        let send_auth = mode == AuthMode::ApiV2Token;
+        let json = self.get_json_with_retry(&url, true, send_auth).await?;
+        Ok(PagedResult {
+            items: extract_user_collection(&json),
+            next_href: json.get("next_href").and_then(Value::as_str).map(String::from),
+        })
+    }
+
+    pub async fn fetch_user_followers_page(
+        &self,
+        user_id: u64,
+        next_href: Option<&str>,
+        limit: usize,
+    ) -> Result<PagedResult<UserSummary>> {
+        let mode = self.auth_mode().await;
+        if mode == AuthMode::OfficialOAuth21 {
+            let url = match next_href {
+                Some(next) => next.to_string(),
+                None => format!(
+                    "{API_OFFICIAL}/users/{user_id}/followers?limit={limit}&linked_partitioning=true"
+                ),
+            };
+            let json = self.get_json_with_retry(&url, false, true).await?;
+            return Ok(PagedResult {
+                items: extract_user_collection(&json),
+                next_href: json.get("next_href").and_then(Value::as_str).map(String::from),
+            });
+        }
+
+        let cid = self.ensure_client_id().await?;
+        let url = match next_href {
+            Some(next) => ensure_query_param(next, "client_id", &cid),
+            None => format!(
+                "{API_V2}/users/{user_id}/followers?limit={limit}&client_id={}",
+                urlencoding::encode(&cid)
+            ),
+        };
+        let send_auth = mode == AuthMode::ApiV2Token;
+        let json = self.get_json_with_retry(&url, true, send_auth).await?;
+        Ok(PagedResult {
+            items: extract_user_collection(&json),
+            next_href: json.get("next_href").and_then(Value::as_str).map(String::from),
+        })
+    }
+
+    pub async fn fetch_likes_page(
+        &self,
+        user_id: Option<u64>,
+        next_href: Option<&str>,
+        limit: usize,
+    ) -> Result<PagedResult<Track>> {
+        let mode = self.auth_mode().await;
         if mode == AuthMode::None {
+            if let Some(uid) = user_id {
+                return self.fetch_user_likes_page(uid, next_href, limit).await;
+            }
             return Err(anyhow!("Sign in to load your Likes"));
         }
 
-        let (url, is_v2) = if mode == AuthMode::OfficialOAuth21 {
-            let u = match next_href {
+        if mode == AuthMode::OfficialOAuth21 {
+            let url = match next_href {
                 Some(next) => next.to_string(),
-                None => format!("{API_OFFICIAL}/me/likes/tracks?limit={limit}&linked_partitioning=true"),
+                None => match user_id {
+                    Some(uid) => format!(
+                        "{API_OFFICIAL}/users/{uid}/likes/tracks?limit={limit}&linked_partitioning=true"
+                    ),
+                    None => format!(
+                        "{API_OFFICIAL}/me/likes/tracks?limit={limit}&linked_partitioning=true"
+                    ),
+                },
             };
-            (u, false)
-        } else {
-            let cid = self.ensure_client_id().await?;
-            let u = match next_href {
-                Some(next) => ensure_query_param(next, "client_id", &cid),
+            let json = self.get_json_with_retry(&url, false, true).await?;
+            return Ok(PagedResult {
+                items: extract_track_collection(&json),
+                next_href: json.get("next_href").and_then(Value::as_str).map(String::from),
+            });
+        }
+
+        let cid = self.ensure_client_id().await?;
+        if let Some(next) = next_href {
+            let url = ensure_query_param(next, "client_id", &cid);
+            let json = self.get_json_with_retry(&url, true, true).await?;
+            return Ok(PagedResult {
+                items: extract_track_collection(&json),
+                next_href: json.get("next_href").and_then(Value::as_str).map(String::from),
+            });
+        }
+
+        let uid = self.resolve_v2_me_id(user_id).await.ok();
+        let mut candidates = Vec::new();
+        if let Some(id) = uid {
+            candidates.push(format!(
+                "{API_V2}/users/{id}/track_likes?limit={limit}&client_id={}",
+                urlencoding::encode(&cid)
+            ));
+            candidates.push(format!(
+                "{API_V2}/users/{id}/likes?limit={limit}&client_id={}",
+                urlencoding::encode(&cid)
+            ));
+        }
+        candidates.push(format!(
+            "{API_V2}/me/likes/tracks?limit={limit}&client_id={}",
+            urlencoding::encode(&cid)
+        ));
+
+        let mut last_err = None;
+        for url in candidates {
+            match self.get_json_with_retry(&url, true, true).await {
+                Ok(json) => {
+                    let items = extract_track_collection(&json);
+                    let next = json.get("next_href").and_then(Value::as_str).map(String::from);
+                    if !items.is_empty() || next.is_none() {
+                        return Ok(PagedResult { items, next_href: next });
+                    }
+                    return Ok(PagedResult { items, next_href: next });
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("Failed to load liked tracks")))
+    }
+
+    pub async fn fetch_user_likes_page(
+        &self,
+        user_id: u64,
+        next_href: Option<&str>,
+        limit: usize,
+    ) -> Result<PagedResult<Track>> {
+        let mode = self.auth_mode().await;
+        if mode == AuthMode::OfficialOAuth21 {
+            let url = match next_href {
+                Some(next) => next.to_string(),
                 None => format!(
-                    "{API_V2}/me/likes/tracks?limit={limit}&client_id={}",
-                    urlencoding::encode(&cid)
+                    "{API_OFFICIAL}/users/{user_id}/likes/tracks?limit={limit}&linked_partitioning=true"
                 ),
             };
-            (u, true)
-        };
+            let json = self.get_json_with_retry(&url, false, true).await?;
+            return Ok(PagedResult {
+                items: extract_track_collection(&json),
+                next_href: json.get("next_href").and_then(Value::as_str).map(String::from),
+            });
+        }
 
-        let json = self.get_json_with_retry(&url, is_v2, true).await?;
-        let next = json.get("next_href").and_then(Value::as_str).map(String::from);
-        let items = json
-            .get("collection")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|item| item.get("track").or(Some(item)).and_then(parse_track))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let cid = self.ensure_client_id().await?;
+        let send_auth = mode == AuthMode::ApiV2Token;
+        if let Some(next) = next_href {
+            let url = ensure_query_param(next, "client_id", &cid);
+            let json = self.get_json_with_retry(&url, true, send_auth).await?;
+            return Ok(PagedResult {
+                items: extract_track_collection(&json),
+                next_href: json.get("next_href").and_then(Value::as_str).map(String::from),
+            });
+        }
 
-        Ok(PagedResult { items, next_href: next })
+        let candidates = [
+            format!(
+                "{API_V2}/users/{user_id}/track_likes?limit={limit}&client_id={}",
+                urlencoding::encode(&cid)
+            ),
+            format!(
+                "{API_V2}/users/{user_id}/likes?limit={limit}&client_id={}",
+                urlencoding::encode(&cid)
+            ),
+        ];
+        let mut last_err = None;
+        for url in candidates {
+            match self.get_json_with_retry(&url, true, send_auth).await {
+                Ok(json) => {
+                    return Ok(PagedResult {
+                        items: extract_track_collection(&json),
+                        next_href: json.get("next_href").and_then(Value::as_str).map(String::from),
+                    });
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("Failed to load user likes")))
+    }
+
+    pub async fn fetch_liked_playlists_page(
+        &self,
+        user_id: Option<u64>,
+        next_href: Option<&str>,
+        limit: usize,
+    ) -> Result<PagedResult<Playlist>> {
+        let mode = self.auth_mode().await;
+        if mode == AuthMode::None {
+            return Err(anyhow!("Sign in to load liked sets"));
+        }
+        if mode == AuthMode::OfficialOAuth21 {
+            let url = match next_href {
+                Some(next) => next.to_string(),
+                None => format!(
+                    "{API_OFFICIAL}/me/likes/playlists?limit={limit}&linked_partitioning=true"
+                ),
+            };
+            let json = self.get_json_with_retry(&url, false, true).await?;
+            return Ok(PagedResult {
+                items: extract_playlist_collection(&json),
+                next_href: json.get("next_href").and_then(Value::as_str).map(String::from),
+            });
+        }
+
+        let cid = self.ensure_client_id().await?;
+        if let Some(next) = next_href {
+            let url = ensure_query_param(next, "client_id", &cid);
+            let json = self.get_json_with_retry(&url, true, true).await?;
+            return Ok(PagedResult {
+                items: extract_playlist_collection(&json),
+                next_href: json.get("next_href").and_then(Value::as_str).map(String::from),
+            });
+        }
+
+        let uid = self.resolve_v2_me_id(user_id).await.ok();
+        let mut candidates = Vec::new();
+        if let Some(id) = uid {
+            candidates.push(format!(
+                "{API_V2}/users/{id}/playlist_likes?limit={limit}&client_id={}",
+                urlencoding::encode(&cid)
+            ));
+            candidates.push(format!(
+                "{API_V2}/users/{id}/likes?limit={limit}&client_id={}",
+                urlencoding::encode(&cid)
+            ));
+        }
+        candidates.push(format!(
+            "{API_V2}/me/library/all?limit={limit}&client_id={}",
+            urlencoding::encode(&cid)
+        ));
+
+        let mut last_err = None;
+        for url in candidates {
+            match self.get_json_with_retry(&url, true, true).await {
+                Ok(json) => {
+                    return Ok(PagedResult {
+                        items: extract_playlist_collection(&json),
+                        next_href: json.get("next_href").and_then(Value::as_str).map(String::from),
+                    });
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("Failed to load liked sets")))
     }
 
     pub async fn fetch_playlists_page(
@@ -561,25 +1481,16 @@ impl SoundCloudClient {
             };
             let json = self.get_json_with_retry(&url, false, true).await?;
             let next = json.get("next_href").and_then(Value::as_str).map(String::from);
-            if let Some(arr) = json.get("collection").and_then(Value::as_array) {
-                for raw in arr {
-                    if let Some(pl) = parse_playlist(raw)
-                        && seen.insert(pl.id)
-                    {
-                        items.push(pl);
-                    }
+            for pl in extract_playlist_collection(&json) {
+                if seen.insert(pl.id) {
+                    items.push(pl);
                 }
             }
             if next_href.is_none() {
                 let liked_url = format!("{API_OFFICIAL}/me/likes/playlists?limit={limit}&linked_partitioning=true");
-                if let Ok(liked_json) = self.get_json_with_retry(&liked_url, false, true).await
-                    && let Some(arr) = liked_json.get("collection").and_then(Value::as_array)
-                {
-                    for raw in arr {
-                        let target = raw.get("playlist").unwrap_or(raw);
-                        if let Some(pl) = parse_playlist(target)
-                            && seen.insert(pl.id)
-                        {
+                if let Ok(liked_json) = self.get_json_with_retry(&liked_url, false, true).await {
+                    for pl in extract_playlist_collection(&liked_json) {
+                        if seen.insert(pl.id) {
                             items.push(pl);
                         }
                     }
@@ -598,21 +1509,27 @@ impl SoundCloudClient {
         };
         let json = self.get_json_with_retry(&url, true, true).await?;
         let next = json.get("next_href").and_then(Value::as_str).map(String::from);
-        let mut seen = HashSet::new();
-        let mut items = Vec::new();
-        if let Some(collection) = json.get("collection").and_then(Value::as_array) {
-            for item in collection {
-                let Some(target) = item.get("playlist").or_else(|| item.get("system_playlist")) else {
-                    continue;
-                };
-                if let Some(pl) = parse_playlist(target)
-                    && seen.insert(pl.id)
-                {
-                    items.push(pl);
-                }
-            }
-        }
+        let items = extract_playlist_collection(&json);
         Ok(PagedResult { items, next_href: next })
+    }
+
+    pub async fn fetch_playlist_detail(&self, playlist_id: u64) -> Result<Playlist> {
+        let mode = self.auth_mode().await;
+        if mode == AuthMode::OfficialOAuth21 {
+            let url = format!("{API_OFFICIAL}/playlists/{playlist_id}?show_tracks=true");
+            let json = self.get_json_with_retry(&url, false, true).await?;
+            let pl = parse_playlist(&json).ok_or_else(|| anyhow!("Could not parse playlist"))?;
+            return self.hydrate_playlist(&pl).await;
+        }
+        let cid = self.ensure_client_id().await?;
+        let send_auth = mode == AuthMode::ApiV2Token;
+        let url = format!(
+            "{API_V2}/playlists/{playlist_id}?representation=full&client_id={}",
+            urlencoding::encode(&cid)
+        );
+        let json = self.get_json_with_retry(&url, true, send_auth).await?;
+        let pl = parse_playlist(&json).ok_or_else(|| anyhow!("Could not parse playlist"))?;
+        self.hydrate_playlist(&pl).await
     }
 
     pub async fn hydrate_playlist(&self, playlist: &Playlist) -> Result<Playlist> {
@@ -630,18 +1547,14 @@ impl SoundCloudClient {
                 }
                 pages += 1;
                 let json = self.get_json_with_retry(&url, false, true).await?;
-                if let Some(arr) = json.get("collection").and_then(Value::as_array) {
-                    tracks.extend(arr.iter().filter_map(parse_track));
-                } else if let Some(arr) = json.as_array() {
-                    tracks.extend(arr.iter().filter_map(parse_track));
-                    break;
-                }
+                tracks.extend(extract_track_collection(&json));
                 next = json.get("next_href").and_then(Value::as_str).map(String::from);
             }
             let mut updated = playlist.clone();
             if !tracks.is_empty() {
                 updated.duration_ms = tracks.iter().map(|t| t.duration_ms).sum();
                 updated.track_count = updated.track_count.max(tracks.len());
+                updated.track_ids = tracks.iter().map(|t| t.id).collect();
                 updated.tracks = tracks;
             }
             updated.needs_hydration = false;
@@ -649,6 +1562,7 @@ impl SoundCloudClient {
         }
 
         let cid = self.ensure_client_id().await?;
+        let send_auth = mode == AuthMode::ApiV2Token;
         let mut by_id: HashMap<u64, Track> = playlist
             .tracks
             .iter()
@@ -664,7 +1578,7 @@ impl SoundCloudClient {
                 playlist.id,
                 urlencoding::encode(&cid)
             );
-            if let Ok(detail) = self.get_json_with_retry(&detail_url, true, true).await
+            if let Ok(detail) = self.get_json_with_retry(&detail_url, true, send_auth).await
                 && let Some(pl) = parse_playlist(&detail)
             {
                 for t in pl.tracks {
@@ -693,7 +1607,7 @@ impl SoundCloudClient {
                 urlencoding::encode(&ids_param),
                 urlencoding::encode(&cid)
             );
-            if let Ok(json) = self.get_json_with_retry(&url, true, true).await
+            if let Ok(json) = self.get_json_with_retry(&url, true, send_auth).await
                 && let Some(arr) = json.as_array()
             {
                 for raw in arr {
@@ -715,60 +1629,420 @@ impl SoundCloudClient {
         Ok(updated)
     }
 
-    pub async fn set_track_liked(&self, user_id: Option<u64>, track_id: u64, liked: bool) -> Result<()> {
+    pub async fn create_playlist(
+        &self,
+        title: &str,
+        is_public: bool,
+        first_track_id: Option<u64>,
+    ) -> Result<Playlist> {
+        let mode = self.auth_mode().await;
+        if mode == AuthMode::None {
+            return Err(anyhow!("Sign in to create playlists"));
+        }
+        let sharing = if is_public { "public" } else { "private" };
+        let tracks_val = match first_track_id {
+            Some(tid) if mode == AuthMode::OfficialOAuth21 => json!([{ "id": tid }]),
+            Some(tid) => json!([tid]),
+            None => json!([]),
+        };
+        let body = json!({
+            "playlist": {
+                "title": title.trim(),
+                "sharing": sharing,
+                "tracks": tracks_val,
+            }
+        });
+        let (url, is_v2) = if mode == AuthMode::OfficialOAuth21 {
+            (format!("{API_OFFICIAL}/playlists"), false)
+        } else {
+            let cid = self.ensure_client_id().await?;
+            (
+                format!("{API_V2}/playlists?client_id={}", urlencoding::encode(&cid)),
+                true,
+            )
+        };
+        let json = self
+            .send_json_with_retry(Method::POST, &url, is_v2, true, Some(&body))
+            .await?;
+        parse_playlist(&json).ok_or_else(|| anyhow!("Playlist created, but response could not be parsed"))
+    }
+
+    pub async fn update_playlist(
+        &self,
+        playlist_id: u64,
+        title: Option<&str>,
+        description: Option<&str>,
+        is_public: Option<bool>,
+        track_ids: Option<&[u64]>,
+    ) -> Result<Playlist> {
+        let mode = self.auth_mode().await;
+        if mode == AuthMode::None {
+            return Err(anyhow!("Sign in to edit playlists"));
+        }
+        let mut inner = serde_json::Map::new();
+        if let Some(t) = title {
+            inner.insert("title".to_string(), json!(t.trim()));
+        }
+        if let Some(d) = description {
+            inner.insert("description".to_string(), json!(d));
+        }
+        if let Some(pub_flag) = is_public {
+            inner.insert(
+                "sharing".to_string(),
+                json!(if pub_flag { "public" } else { "private" }),
+            );
+        }
+        if let Some(ids) = track_ids {
+            if mode == AuthMode::OfficialOAuth21 {
+                let objs: Vec<Value> = ids.iter().map(|id| json!({ "id": id })).collect();
+                inner.insert("tracks".to_string(), Value::Array(objs));
+            } else {
+                inner.insert("tracks".to_string(), json!(ids));
+            }
+        }
+        let body = json!({ "playlist": Value::Object(inner) });
+        let (url, is_v2) = if mode == AuthMode::OfficialOAuth21 {
+            (format!("{API_OFFICIAL}/playlists/{playlist_id}"), false)
+        } else {
+            let cid = self.ensure_client_id().await?;
+            (
+                format!(
+                    "{API_V2}/playlists/{playlist_id}?client_id={}",
+                    urlencoding::encode(&cid)
+                ),
+                true,
+            )
+        };
+        let json = self
+            .send_json_with_retry(Method::PUT, &url, is_v2, true, Some(&body))
+            .await?;
+        parse_playlist(&json).ok_or_else(|| anyhow!("Failed to parse updated playlist"))
+    }
+
+    pub async fn delete_playlist(&self, playlist_id: u64) -> Result<()> {
+        let mode = self.auth_mode().await;
+        if mode == AuthMode::None {
+            return Err(anyhow!("Sign in to delete playlists"));
+        }
+        let (url, is_v2) = if mode == AuthMode::OfficialOAuth21 {
+            (format!("{API_OFFICIAL}/playlists/{playlist_id}"), false)
+        } else {
+            let cid = self.ensure_client_id().await?;
+            (
+                format!(
+                    "{API_V2}/playlists/{playlist_id}?client_id={}",
+                    urlencoding::encode(&cid)
+                ),
+                true,
+            )
+        };
+        self.request_with_retry(Method::DELETE, &url, is_v2, true, None)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn fetch_track_detail(&self, track_id: u64) -> Result<Track> {
+        let mode = self.auth_mode().await;
+        if mode == AuthMode::OfficialOAuth21 {
+            let url = format!("{API_OFFICIAL}/tracks/{track_id}");
+            let json = self.get_json_with_retry(&url, false, true).await?;
+            return parse_track(&json).ok_or_else(|| anyhow!("Could not parse track"));
+        }
+        let cid = self.ensure_client_id().await?;
+        let send_auth = mode == AuthMode::ApiV2Token;
+        let url = format!(
+            "{API_V2}/tracks/{track_id}?client_id={}",
+            urlencoding::encode(&cid)
+        );
+        let json = self.get_json_with_retry(&url, true, send_auth).await?;
+        parse_track(&json).ok_or_else(|| anyhow!("Could not parse track"))
+    }
+
+    pub async fn fetch_track_comments_page(
+        &self,
+        track_id: u64,
+        next_href: Option<&str>,
+        limit: usize,
+    ) -> Result<PagedResult<Comment>> {
+        let mode = self.auth_mode().await;
+        if mode == AuthMode::OfficialOAuth21 {
+            let url = match next_href {
+                Some(next) => next.to_string(),
+                None => format!(
+                    "{API_OFFICIAL}/tracks/{track_id}/comments?limit={limit}&linked_partitioning=true"
+                ),
+            };
+            let json = self.get_json_with_retry(&url, false, true).await?;
+            return Ok(PagedResult {
+                items: extract_comment_collection(&json, track_id),
+                next_href: json.get("next_href").and_then(Value::as_str).map(String::from),
+            });
+        }
+
+        let cid = self.ensure_client_id().await?;
+        let send_auth = mode == AuthMode::ApiV2Token;
+        let url = match next_href {
+            Some(next) => ensure_query_param(next, "client_id", &cid),
+            None => format!(
+                "{API_V2}/tracks/{track_id}/comments?threaded=0&filter_replies=0&limit={limit}&client_id={}",
+                urlencoding::encode(&cid)
+            ),
+        };
+        let json = self.get_json_with_retry(&url, true, send_auth).await?;
+        Ok(PagedResult {
+            items: extract_comment_collection(&json, track_id),
+            next_href: json.get("next_href").and_then(Value::as_str).map(String::from),
+        })
+    }
+
+    pub async fn post_track_comment(
+        &self,
+        track_id: u64,
+        body_text: &str,
+        timestamp_ms: u64,
+    ) -> Result<Comment> {
+        let mode = self.auth_mode().await;
+        if mode == AuthMode::None {
+            return Err(anyhow!("Sign in to post comments"));
+        }
+        let body = json!({
+            "comment": {
+                "body": body_text.trim(),
+                "timestamp": timestamp_ms,
+            }
+        });
+        let (url, is_v2) = if mode == AuthMode::OfficialOAuth21 {
+            (format!("{API_OFFICIAL}/tracks/{track_id}/comments"), false)
+        } else {
+            let cid = self.ensure_client_id().await?;
+            (
+                format!(
+                    "{API_V2}/tracks/{track_id}/comments?client_id={}",
+                    urlencoding::encode(&cid)
+                ),
+                true,
+            )
+        };
+        let json = self
+            .send_json_with_retry(Method::POST, &url, is_v2, true, Some(&body))
+            .await?;
+        parse_comment(&json, track_id).ok_or_else(|| anyhow!("Comment posted, could not parse response"))
+    }
+
+    pub async fn delete_comment(&self, comment_id: u64) -> Result<()> {
+        let mode = self.auth_mode().await;
+        if mode == AuthMode::None {
+            return Err(anyhow!("Sign in to delete comments"));
+        }
+        let (url, is_v2) = if mode == AuthMode::OfficialOAuth21 {
+            (format!("{API_OFFICIAL}/comments/{comment_id}"), false)
+        } else {
+            let cid = self.ensure_client_id().await?;
+            (
+                format!(
+                    "{API_V2}/comments/{comment_id}?client_id={}",
+                    urlencoding::encode(&cid)
+                ),
+                true,
+            )
+        };
+        self.request_with_retry(Method::DELETE, &url, is_v2, true, None)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn fetch_related_tracks(&self, track_id: u64, limit: usize) -> Result<Vec<Track>> {
+        let mode = self.auth_mode().await;
+        if mode == AuthMode::OfficialOAuth21 {
+            let url = format!(
+                "{API_OFFICIAL}/tracks/{track_id}/related?limit={limit}&linked_partitioning=true"
+            );
+            let json = self.get_json_with_retry(&url, false, true).await?;
+            return Ok(extract_track_collection(&json));
+        }
+
+        let cid = self.ensure_client_id().await?;
+        let send_auth = mode == AuthMode::ApiV2Token;
+        let url = format!(
+            "{API_V2}/tracks/{track_id}/related?limit={limit}&client_id={}",
+            urlencoding::encode(&cid)
+        );
+        let json = self.get_json_with_retry(&url, true, send_auth).await?;
+        Ok(extract_track_collection(&json))
+    }
+
+    pub async fn set_track_liked(
+        &self,
+        user_id: Option<u64>,
+        track_id: u64,
+        liked: bool,
+    ) -> Result<()> {
         let mode = self.auth_mode().await;
         match mode {
             AuthMode::OfficialOAuth21 => {
                 let method = if liked { Method::POST } else { Method::DELETE };
                 let url = format!("{API_OFFICIAL}/likes/tracks/{track_id}");
-                let resp = self.send_request(method.clone(), &url, true).await?;
-                if resp.status().is_success() {
-                    return Ok(());
-                }
-                if resp.status().as_u16() == 401 && self.try_refresh_official_token().await.is_ok() {
-                    let retry = self.send_request(method, &url, true).await?;
-                    if retry.status().is_success() {
-                        return Ok(());
-                    }
-                    return Err(anyhow!("Like sync failed: HTTP {}", retry.status()));
-                }
-                Err(anyhow!("Like sync failed: HTTP {}", resp.status()))
+                self.request_with_retry(method, &url, false, true, None)
+                    .await?;
+                Ok(())
             }
             AuthMode::ApiV2Token => {
-                let uid = user_id.ok_or_else(|| anyhow!("Missing SoundCloud user ID"))?;
+                let uid = self.resolve_v2_me_id(user_id).await?;
                 let cid = self.ensure_client_id().await?;
                 let method = if liked { Method::PUT } else { Method::DELETE };
                 let url = format!(
                     "{API_V2}/users/{uid}/track_likes/{track_id}?client_id={}",
                     urlencoding::encode(&cid)
                 );
-                let resp = self.send_request(method.clone(), &url, true).await?;
-                if resp.status().is_success() {
-                    return Ok(());
-                }
-                if matches!(resp.status().as_u16(), 401 | 403)
-                    && let Ok(new_cid) = self.refresh_client_id().await
-                {
-                    let updated_url = replace_query_param(&url, "client_id", &new_cid);
-                    let retry = self.send_request(method, &updated_url, true).await?;
-                    if retry.status().is_success() {
-                        return Ok(());
-                    }
-                    return Err(anyhow!("Like sync failed: HTTP {}", retry.status()));
-                }
-                Err(anyhow!("Like sync failed: HTTP {}", resp.status()))
+                self.request_with_retry(method, &url, true, true, None)
+                    .await?;
+                Ok(())
             }
             AuthMode::None => Ok(()),
         }
     }
 
-    pub async fn resolve_stream_url(&self, track: &Track) -> Result<String> {
-        if track.is_demo {
-            return Err(anyhow!(
-                "Demo preview track — connect to SoundCloud to stream live audio"
-            ));
+    pub async fn set_playlist_liked(
+        &self,
+        user_id: Option<u64>,
+        playlist_id: u64,
+        liked: bool,
+    ) -> Result<()> {
+        let mode = self.auth_mode().await;
+        match mode {
+            AuthMode::OfficialOAuth21 => {
+                let method = if liked { Method::POST } else { Method::DELETE };
+                let url = format!("{API_OFFICIAL}/likes/playlists/{playlist_id}");
+                self.request_with_retry(method, &url, false, true, None)
+                    .await?;
+                Ok(())
+            }
+            AuthMode::ApiV2Token => {
+                let uid = self.resolve_v2_me_id(user_id).await?;
+                let cid = self.ensure_client_id().await?;
+                let method = if liked { Method::PUT } else { Method::DELETE };
+                let url = format!(
+                    "{API_V2}/users/{uid}/playlist_likes/{playlist_id}?client_id={}",
+                    urlencoding::encode(&cid)
+                );
+                self.request_with_retry(method, &url, true, true, None)
+                    .await?;
+                Ok(())
+            }
+            AuthMode::None => Ok(()),
         }
+    }
 
+    pub async fn set_user_followed(&self, target_user_id: u64, followed: bool) -> Result<()> {
+        let mode = self.auth_mode().await;
+        match mode {
+            AuthMode::OfficialOAuth21 => {
+                let method = if followed { Method::PUT } else { Method::DELETE };
+                let url = format!("{API_OFFICIAL}/me/followings/{target_user_id}");
+                self.request_with_retry(method, &url, false, true, None)
+                    .await?;
+                Ok(())
+            }
+            AuthMode::ApiV2Token => {
+                let cid = self.ensure_client_id().await?;
+                let method = if followed { Method::PUT } else { Method::DELETE };
+                let url = format!(
+                    "{API_V2}/me/followings/{target_user_id}?client_id={}",
+                    urlencoding::encode(&cid)
+                );
+                self.request_with_retry(method, &url, true, true, None)
+                    .await?;
+                Ok(())
+            }
+            AuthMode::None => Err(anyhow!("Sign in to follow artists")),
+        }
+    }
+
+    pub async fn set_track_reposted(
+        &self,
+        user_id: Option<u64>,
+        track_id: u64,
+        reposted: bool,
+    ) -> Result<()> {
+        let mode = self.auth_mode().await;
+        match mode {
+            AuthMode::OfficialOAuth21 => {
+                let method = if reposted { Method::POST } else { Method::DELETE };
+                let url = format!("{API_OFFICIAL}/reposts/tracks/{track_id}");
+                self.request_with_retry(method, &url, false, true, None)
+                    .await?;
+                Ok(())
+            }
+            AuthMode::ApiV2Token => {
+                let cid = self.ensure_client_id().await?;
+                let method = if reposted { Method::PUT } else { Method::DELETE };
+                let primary = format!(
+                    "{API_V2}/me/track_reposts/{track_id}?client_id={}",
+                    urlencoding::encode(&cid)
+                );
+                if self
+                    .request_with_retry(method.clone(), &primary, true, true, None)
+                    .await
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+                let uid = self.resolve_v2_me_id(user_id).await?;
+                let fallback = format!(
+                    "{API_V2}/users/{uid}/track_reposts/{track_id}?client_id={}",
+                    urlencoding::encode(&cid)
+                );
+                self.request_with_retry(method, &fallback, true, true, None)
+                    .await?;
+                Ok(())
+            }
+            AuthMode::None => Err(anyhow!("Sign in to repost tracks")),
+        }
+    }
+
+    pub async fn set_playlist_reposted(
+        &self,
+        user_id: Option<u64>,
+        playlist_id: u64,
+        reposted: bool,
+    ) -> Result<()> {
+        let mode = self.auth_mode().await;
+        match mode {
+            AuthMode::OfficialOAuth21 => {
+                let method = if reposted { Method::POST } else { Method::DELETE };
+                let url = format!("{API_OFFICIAL}/reposts/playlists/{playlist_id}");
+                self.request_with_retry(method, &url, false, true, None)
+                    .await?;
+                Ok(())
+            }
+            AuthMode::ApiV2Token => {
+                let cid = self.ensure_client_id().await?;
+                let method = if reposted { Method::PUT } else { Method::DELETE };
+                let primary = format!(
+                    "{API_V2}/me/playlist_reposts/{playlist_id}?client_id={}",
+                    urlencoding::encode(&cid)
+                );
+                if self
+                    .request_with_retry(method.clone(), &primary, true, true, None)
+                    .await
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+                let uid = self.resolve_v2_me_id(user_id).await?;
+                let fallback = format!(
+                    "{API_V2}/users/{uid}/playlist_reposts/{playlist_id}?client_id={}",
+                    urlencoding::encode(&cid)
+                );
+                self.request_with_retry(method, &fallback, true, true, None)
+                    .await?;
+                Ok(())
+            }
+            AuthMode::None => Err(anyhow!("Sign in to repost playlists")),
+        }
+    }
+
+    pub async fn resolve_stream_url(&self, track: &Track) -> Result<String> {
         let mode = self.auth_mode().await;
         if mode == AuthMode::OfficialOAuth21 {
             let streams_url = format!("{API_OFFICIAL}/tracks/{}/streams", track.id);
@@ -897,6 +2171,136 @@ fn pick_best_transcoding(transcodings: &[Transcoding]) -> Option<&Transcoding> {
     transcodings.iter().max_by_key(|t| score(t))
 }
 
+fn extract_track_collection(json: &Value) -> Vec<Track> {
+    let arr = json
+        .get("collection")
+        .and_then(Value::as_array)
+        .or_else(|| json.as_array());
+    let Some(items) = arr else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        let candidate = item
+            .get("track")
+            .or_else(|| item.get("origin"))
+            .unwrap_or(item);
+        if let Some(track) = parse_track(candidate)
+            && seen.insert(track.id)
+        {
+            out.push(track);
+        }
+    }
+    out
+}
+
+fn extract_stream_tracks(json: &Value) -> Vec<Track> {
+    let arr = json
+        .get("collection")
+        .and_then(Value::as_array)
+        .or_else(|| json.as_array());
+    let Some(items) = arr else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        let is_repost = item
+            .get("type")
+            .and_then(Value::as_str)
+            .map(|t| t.contains("repost"))
+            .unwrap_or(false);
+        let reposter = if is_repost {
+            item.get("user")
+                .and_then(|u| u.get("username"))
+                .and_then(Value::as_str)
+                .map(String::from)
+        } else {
+            None
+        };
+        let candidate = item
+            .get("track")
+            .or_else(|| item.get("origin"))
+            .unwrap_or(item);
+        if let Some(mut track) = parse_track(candidate)
+            && seen.insert(track.id)
+        {
+            if reposter.is_some() {
+                track.reposted_by = reposter;
+            }
+            out.push(track);
+        }
+    }
+    out
+}
+
+fn extract_playlist_collection(json: &Value) -> Vec<Playlist> {
+    let arr = json
+        .get("collection")
+        .and_then(Value::as_array)
+        .or_else(|| json.as_array());
+    let Some(items) = arr else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        let target = if let Some(pl) = item.get("playlist") {
+            pl
+        } else if let Some(spl) = item.get("system_playlist") {
+            spl
+        } else if item.get("kind").and_then(Value::as_str) == Some("playlist")
+            || item.get("tracks").is_some()
+            || item.get("track_count").is_some()
+        {
+            item
+        } else {
+            continue;
+        };
+        if let Some(pl) = parse_playlist(target)
+            && seen.insert(pl.id)
+        {
+            out.push(pl);
+        }
+    }
+    out
+}
+
+fn extract_user_collection(json: &Value) -> Vec<UserSummary> {
+    let arr = json
+        .get("collection")
+        .and_then(Value::as_array)
+        .or_else(|| json.as_array());
+    let Some(items) = arr else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        let target = item.get("user").unwrap_or(item);
+        let user = parse_user(target);
+        if user.id != 0 && seen.insert(user.id) {
+            out.push(user);
+        }
+    }
+    out
+}
+
+fn extract_comment_collection(json: &Value, fallback_track_id: u64) -> Vec<Comment> {
+    let arr = json
+        .get("collection")
+        .and_then(Value::as_array)
+        .or_else(|| json.as_array());
+    let Some(items) = arr else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| parse_comment(item, fallback_track_id))
+        .collect()
+}
+
 fn parse_user(v: &Value) -> UserSummary {
     UserSummary {
         id: v.get("id").and_then(Value::as_u64).unwrap_or(0),
@@ -905,9 +2309,82 @@ fn parse_user(v: &Value) -> UserSummary {
             .and_then(Value::as_str)
             .unwrap_or("Unknown Artist")
             .to_string(),
+        full_name: v
+            .get("full_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from),
         avatar_url: v.get("avatar_url").and_then(Value::as_str).map(String::from),
         permalink_url: v.get("permalink_url").and_then(Value::as_str).map(String::from),
         verified: v.get("verified").and_then(Value::as_bool).unwrap_or(false),
+        followers_count: v.get("followers_count").and_then(Value::as_u64).unwrap_or(0),
+        track_count: v.get("track_count").and_then(Value::as_u64).unwrap_or(0),
+        city: v
+            .get("city")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from),
+        country_code: v
+            .get("country_code")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from),
+    }
+}
+
+fn parse_user_profile(v: &Value) -> UserProfile {
+    let banner_url = v
+        .get("visuals")
+        .and_then(|vis| vis.get("visuals"))
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|item| item.get("visual_url"))
+        .and_then(Value::as_str)
+        .map(String::from);
+
+    UserProfile {
+        id: v.get("id").and_then(Value::as_u64).unwrap_or(0),
+        username: v
+            .get("username")
+            .and_then(Value::as_str)
+            .unwrap_or("Unknown Artist")
+            .to_string(),
+        full_name: v
+            .get("full_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from),
+        avatar_url: v.get("avatar_url").and_then(Value::as_str).map(String::from),
+        banner_url,
+        permalink_url: v.get("permalink_url").and_then(Value::as_str).map(String::from),
+        verified: v.get("verified").and_then(Value::as_bool).unwrap_or(false),
+        description: v
+            .get("description")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from),
+        city: v
+            .get("city")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from),
+        country_code: v
+            .get("country_code")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from),
+        followers_count: v.get("followers_count").and_then(Value::as_u64).unwrap_or(0),
+        followings_count: v.get("followings_count").and_then(Value::as_u64).unwrap_or(0),
+        track_count: v.get("track_count").and_then(Value::as_u64).unwrap_or(0),
+        playlist_count: v.get("playlist_count").and_then(Value::as_u64).unwrap_or(0),
+        likes_count: v
+            .get("likes_count")
+            .or_else(|| v.get("public_favorites_count"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        reposts_count: v.get("reposts_count").and_then(Value::as_u64).unwrap_or(0),
     }
 }
 
@@ -917,9 +2394,14 @@ fn parse_track(v: &Value) -> Option<Track> {
     let user = v.get("user").map(parse_user).unwrap_or(UserSummary {
         id: 0,
         username: "Unknown Artist".to_string(),
+        full_name: None,
         avatar_url: None,
         permalink_url: None,
         verified: false,
+        followers_count: 0,
+        track_count: 0,
+        city: None,
+        country_code: None,
     });
 
     let transcodings = v
@@ -976,6 +2458,30 @@ fn parse_track(v: &Value) -> Option<Track> {
             .map(String::from),
         playback_count: v.get("playback_count").and_then(Value::as_u64).unwrap_or(0),
         likes_count,
+        comment_count: v.get("comment_count").and_then(Value::as_u64).unwrap_or(0),
+        reposts_count: v.get("reposts_count").and_then(Value::as_u64).unwrap_or(0),
+        description: v
+            .get("description")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from),
+        tag_list: v
+            .get("tag_list")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from),
+        created_at: v
+            .get("display_date")
+            .or_else(|| v.get("release_date"))
+            .or_else(|| v.get("created_at"))
+            .and_then(Value::as_str)
+            .map(String::from),
+        license: v
+            .get("license")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from),
+        reposted_by: None,
         transcodings,
         track_authorization: v
             .get("track_authorization")
@@ -984,7 +2490,6 @@ fn parse_track(v: &Value) -> Option<Track> {
         official_stream_url: v.get("stream_url").and_then(Value::as_str).map(String::from),
         streamable: v.get("streamable").and_then(Value::as_bool).unwrap_or(true),
         is_preview_only: all_snipped,
-        is_demo: false,
     })
 }
 
@@ -994,9 +2499,14 @@ fn parse_playlist(v: &Value) -> Option<Playlist> {
     let user = v.get("user").map(parse_user).unwrap_or(UserSummary {
         id: 0,
         username: "SoundCloud".to_string(),
+        full_name: None,
         avatar_url: None,
         permalink_url: None,
         verified: false,
+        followers_count: 0,
+        track_count: 0,
+        city: None,
+        country_code: None,
     });
 
     let mut tracks = Vec::new();
@@ -1019,6 +2529,13 @@ fn parse_playlist(v: &Value) -> Option<Playlist> {
         .unwrap_or_else(|| track_ids.len().max(tracks.len()));
 
     let needs_hydration = tracks.len() < track_ids.len() || tracks.len() < track_count;
+    let is_album = v.get("is_album").and_then(Value::as_bool).unwrap_or(false)
+        || v.get("set_type").and_then(Value::as_str) == Some("album");
+    let is_public = v
+        .get("sharing")
+        .and_then(Value::as_str)
+        .map(|s| s != "private")
+        .unwrap_or(true);
 
     Some(Playlist {
         id,
@@ -1030,6 +2547,55 @@ fn parse_playlist(v: &Value) -> Option<Playlist> {
         tracks,
         track_ids,
         needs_hydration,
+        description: v
+            .get("description")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from),
+        is_album,
+        is_public,
+        likes_count: v.get("likes_count").and_then(Value::as_u64).unwrap_or(0),
+        reposts_count: v.get("reposts_count").and_then(Value::as_u64).unwrap_or(0),
+        permalink_url: v.get("permalink_url").and_then(Value::as_str).map(String::from),
+        created_at: v
+            .get("display_date")
+            .or_else(|| v.get("created_at"))
+            .and_then(Value::as_str)
+            .map(String::from),
+        genre: v
+            .get("genre")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from),
+        reposted_by: None,
+    })
+}
+
+fn parse_comment(v: &Value, fallback_track_id: u64) -> Option<Comment> {
+    let id = v.get("id").and_then(Value::as_u64)?;
+    let body = v.get("body").and_then(Value::as_str)?.trim().to_string();
+    if body.is_empty() {
+        return None;
+    }
+    let user = v.get("user").map(parse_user).unwrap_or(UserSummary {
+        id: v.get("user_id").and_then(Value::as_u64).unwrap_or(0),
+        username: "SoundCloud User".to_string(),
+        full_name: None,
+        avatar_url: None,
+        permalink_url: None,
+        verified: false,
+        followers_count: 0,
+        track_count: 0,
+        city: None,
+        country_code: None,
+    });
+    Some(Comment {
+        id,
+        body,
+        timestamp_ms: v.get("timestamp").and_then(Value::as_u64).unwrap_or(0),
+        created_at: v.get("created_at").and_then(Value::as_str).map(String::from),
+        user,
+        track_id: v.get("track_id").and_then(Value::as_u64).unwrap_or(fallback_track_id),
     })
 }
 
@@ -1067,93 +2633,17 @@ pub async fn fetch_waveform(waveform_url: &str, seed: u64, bars: usize) -> Wavef
     }
 }
 
-pub fn demo_tracks() -> Vec<Track> {
-    let entries = [
-        (9001u64, "Glass Horizon", "kairo.wav", "Electronic", 224_000, 184_200, 9_410),
-        (9002, "Midnight Transit", "nora & lin", "Ambient", 268_000, 92_450, 4_830),
-        (9003, "Amber Pulse (Club Edit)", "soren", "House", 197_000, 412_800, 22_900),
-        (9004, "Rain on Acrylic", "milo static", "Lo-Fi", 183_000, 65_100, 3_620),
-        (9005, "Subzero Drift", "vekta", "Synthwave", 251_000, 309_000, 15_700),
-        (9006, "Velvet Echoes", "tessa north", "Indie Electronic", 214_000, 128_500, 7_190),
-        (9007, "Chrome Lullaby", "atelier 09", "Garage", 205_000, 241_300, 11_800),
-        (9008, "Solar Flare 2AM", "dusk fm", "Breakbeat", 242_000, 518_400, 29_300),
-    ];
-
-    entries
-        .into_iter()
-        .map(|(id, title, artist, genre, duration_ms, plays, likes)| Track {
-            id,
-            title: title.to_string(),
-            user: UserSummary {
-                id: id + 1000,
-                username: artist.to_string(),
-                avatar_url: None,
-                permalink_url: None,
-                verified: id % 2 == 1,
-            },
-            duration_ms,
-            artwork_url: None,
-            waveform_url: None,
-            permalink_url: None,
-            genre: Some(genre.to_string()),
-            playback_count: plays,
-            likes_count: likes,
-            transcodings: Vec::new(),
-            track_authorization: None,
-            official_stream_url: None,
-            streamable: false,
-            is_preview_only: false,
-            is_demo: true,
-        })
-        .collect()
-}
-
-pub fn demo_playlists(tracks: &[Track]) -> Vec<Playlist> {
-    let pick = |ids: &[u64]| -> Vec<Track> {
-        ids.iter()
-            .filter_map(|id| tracks.iter().find(|t| t.id == *id).cloned())
-            .collect()
-    };
-    let make = |id: u64, title: &str, curator: &str, ids: &[u64]| {
-        let items = pick(ids);
-        let duration_ms = items.iter().map(|t| t.duration_ms).sum();
-        let track_ids = items.iter().map(|t| t.id).collect();
-        Playlist {
-            id,
-            title: title.to_string(),
-            user: UserSummary {
-                id: id + 50,
-                username: curator.to_string(),
-                avatar_url: None,
-                permalink_url: None,
-                verified: false,
-            },
-            artwork_url: None,
-            track_count: items.len(),
-            duration_ms,
-            tracks: items,
-            track_ids,
-            needs_hydration: false,
-        }
-    };
-
-    vec![
-        make(7001, "Late Night Obsidian", "Soundrust Preview", &[9003, 9001, 9002, 9005, 9007]),
-        make(7002, "Club Pulse 2AM", "SoundCloud Selects", &[9008, 9003, 9007, 9005]),
-        make(7003, "Tokyo Rain Transit", "nora & lin", &[9002, 9004, 9001, 9006]),
-        make(7004, "Faceted Synth Archive", "Soundrust Preview", &[9005, 9006, 9001, 9008]),
-    ]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn parse_playlist_detects_stub_tracks() {
-        let raw = serde_json::json!({
+    fn parse_playlist_detects_stub_tracks_and_album() {
+        let raw = json!({
             "id": 42,
-            "title": "My Set",
+            "title": "My Album",
+            "is_album": true,
+            "sharing": "private",
             "track_count": 3,
             "tracks": [
                 { "id": 1, "title": "Track 1", "duration": 1000, "user": { "id": 9, "username": "a" } },
@@ -1165,6 +2655,55 @@ mod tests {
         assert_eq!(pl.tracks.len(), 1);
         assert_eq!(pl.track_ids, vec![1, 2, 3]);
         assert!(pl.needs_hydration);
+        assert!(pl.is_album);
+        assert!(!pl.is_public);
+    }
+
+    #[test]
+    fn parse_user_profile_extracts_banner_and_stats() {
+        let raw = json!({
+            "id": 101,
+            "username": "kairo",
+            "verified": true,
+            "followers_count": 4200,
+            "followings_count": 88,
+            "track_count": 19,
+            "playlist_count": 4,
+            "likes_count": 350,
+            "city": "Berlin",
+            "country_code": "DE",
+            "visuals": {
+                "visuals": [{ "visual_url": "https://i1.sndcdn.com/visuals-test.jpg" }]
+            }
+        });
+        let profile = parse_user_profile(&raw);
+        assert_eq!(profile.id, 101);
+        assert!(profile.verified);
+        assert_eq!(profile.followers_count, 4200);
+        assert_eq!(profile.banner_url.as_deref(), Some("https://i1.sndcdn.com/visuals-test.jpg"));
+        assert_eq!(profile.location().as_deref(), Some("Berlin, DE"));
+    }
+
+    #[test]
+    fn extract_likes_handles_nested_and_flat_tracks() {
+        let raw = json!({
+            "collection": [
+                { "track": { "id": 10, "title": "First", "likes_count": 55 } },
+                { "id": 20, "title": "Second", "favoritings_count": 12 }
+            ]
+        });
+        let tracks = extract_track_collection(&raw);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].likes_count, 55);
+        assert_eq!(tracks[1].likes_count, 12);
+    }
+
+    #[test]
+    fn soundcloud_url_detection() {
+        assert!(looks_like_soundcloud_url("https://soundcloud.com/artist/track"));
+        assert!(looks_like_soundcloud_url("on.soundcloud.com/abc") == false);
+        assert!(looks_like_soundcloud_url("https://on.soundcloud.com/abc"));
+        assert!(!looks_like_soundcloud_url("ambient electronic"));
     }
 
     #[test]

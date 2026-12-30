@@ -1,12 +1,21 @@
-use crate::artwork::{placeholder_accent_for, placeholder_gradient_for};
+use crate::artwork::{decode_embedded_image, placeholder_accent_for, placeholder_gradient_for};
 use crate::theme::Theme;
 use gpui::{
-    AnyElement, App, Div, ElementId, FontWeight, Hsla, IntoElement, MouseButton, ParentElement,
-    RenderImage, SharedString, Stateful, Styled, Window, div, img, linear_color_stop,
-    linear_gradient, prelude::*, px,
+    Animation, AnimationElement, AnimationExt, AnyElement, App, Div, ElementId, FontWeight, Hsla,
+    IntoElement, MouseButton, ParentElement, RenderImage, SharedString, Stateful, Styled, Window,
+    div, img, linear_color_stop, linear_gradient, prelude::*, pulsating_between, px,
 };
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+const APP_ICON_BYTES: &[u8] = include_bytes!("../../assets/icons/soundrust-icon-128.png");
+
+fn app_icon_image() -> Option<Arc<RenderImage>> {
+    static ICON: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
+    ICON.get_or_init(|| decode_embedded_image(APP_ICON_BYTES))
+        .clone()
+}
 
 pub type SeekCallback = Rc<dyn Fn(f32, &mut Window, &mut App)>;
 
@@ -82,32 +91,25 @@ pub fn hairline_v() -> Div {
 }
 
 pub fn brand_mark() -> Div {
-    let bars = [8.0f32, 15.0, 19.0, 12.0, 16.0];
-    div()
-        .w(px(32.0))
-        .h(px(32.0))
-        .flex_shrink_0()
-        .rounded(px(9.0))
-        .flex()
-        .items_end()
-        .justify_center()
-        .gap(px(2.5))
-        .pb(px(6.5))
-        .bg(linear_gradient(
-            155.0,
-            linear_color_stop(Theme::sc_orange_bright(), 0.0),
-            linear_color_stop(Theme::sc_orange_deep(), 1.0),
-        ))
-        .border_1()
-        .border_color(Theme::with_alpha(Theme::text_primary(), 0.28))
-        .shadow(Theme::shadow_orange_orb())
-        .children(bars.into_iter().map(|h| {
-            div()
-                .w(px(2.5))
-                .h(px(h))
-                .rounded(px(2.0))
-                .bg(Theme::text_primary())
-        }))
+    if let Some(icon) = app_icon_image() {
+        div()
+            .w(px(36.0))
+            .h(px(36.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(img(icon).w(px(36.0)).h(px(36.0)))
+    } else {
+        div()
+            .w(px(34.0))
+            .h(px(34.0))
+            .flex_shrink_0()
+            .rounded(px(9.0))
+            .bg(Theme::bg_slab_top())
+            .border_1()
+            .border_color(Theme::hairline_strong())
+    }
 }
 
 pub fn cover_art(
@@ -174,6 +176,73 @@ pub fn cover_art(
             )
             .into_any_element()
     }
+}
+
+pub fn artist_avatar(
+    image: Option<Arc<RenderImage>>,
+    seed: u64,
+    name: &str,
+    size_px: f32,
+) -> AnyElement {
+    if let Some(rendered) = image {
+        div()
+            .w(px(size_px))
+            .h(px(size_px))
+            .flex_shrink_0()
+            .rounded_full()
+            .overflow_hidden()
+            .border_1()
+            .border_color(Theme::with_alpha(Theme::text_primary(), 0.22))
+            .shadow(Theme::shadow_artwork())
+            .child(img(rendered).w(px(size_px)).h(px(size_px)))
+            .into_any_element()
+    } else {
+        let (a, b) = placeholder_gradient_for(seed);
+        let rim = placeholder_accent_for(seed);
+        let initial = name
+            .chars()
+            .find(|c| !c.is_whitespace())
+            .map(|c| c.to_ascii_uppercase().to_string())
+            .unwrap_or_else(|| "A".to_string());
+        let font_sz = (size_px * 0.36).clamp(11.0, 40.0);
+        div()
+            .w(px(size_px))
+            .h(px(size_px))
+            .flex_shrink_0()
+            .rounded_full()
+            .overflow_hidden()
+            .bg(linear_gradient(
+                145.0,
+                linear_color_stop(a, 0.0),
+                linear_color_stop(b, 1.0),
+            ))
+            .border_1()
+            .border_color(Theme::with_alpha(rim, 0.55))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(font_sz))
+            .font_weight(FontWeight::BOLD)
+            .text_color(Theme::text_primary())
+            .child(initial)
+            .into_any_element()
+    }
+}
+
+pub fn verified_mark() -> Div {
+    div()
+        .w(px(14.0))
+        .h(px(14.0))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(Theme::sc_orange())
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(9.0))
+        .font_weight(FontWeight::BOLD)
+        .text_color(Theme::text_primary())
+        .child("✓")
 }
 
 pub fn play_orb(id: impl Into<ElementId>, is_playing: bool, size_px: f32) -> Stateful<Div> {
@@ -308,6 +377,103 @@ pub fn obsidian_btn(id: impl Into<ElementId>, label: impl Into<SharedString>) ->
         .child(label.into())
 }
 
+pub fn toggle_action_btn(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+) -> Stateful<Div> {
+    let base = div()
+        .id(id)
+        .h(px(34.0))
+        .px(px(14.0))
+        .flex_shrink_0()
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .border_1()
+        .text_size(px(12.5))
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer();
+
+    if active {
+        base.bg(Theme::active_tint_bg())
+            .border_color(Theme::sc_orange())
+            .text_color(Theme::sc_orange_bright())
+            .hover(|s| s.opacity(0.9))
+    } else {
+        base.bg(linear_gradient(
+            180.0,
+            linear_color_stop(Theme::bg_prism_top(), 0.0),
+            linear_color_stop(Theme::bg_slab_bot(), 1.0),
+        ))
+        .border_color(Theme::hairline_strong())
+        .text_color(Theme::text_primary())
+        .hover(|s| s.bg(Theme::bg_hover()).border_color(Theme::hairline_prism()))
+    }
+    .child(label.into())
+}
+
+pub fn filter_pill(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(30.0))
+        .px(px(12.0))
+        .flex_shrink_0()
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .border_1()
+        .cursor_pointer()
+        .text_size(px(12.5))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .when(active, |el| {
+            el.bg(Theme::active_tint_bg())
+                .border_color(Theme::sc_orange())
+                .text_color(Theme::sc_orange_bright())
+        })
+        .when(!active, |el| {
+            el.bg(Theme::bg_well())
+                .border_color(Theme::hairline())
+                .text_color(Theme::text_secondary())
+                .hover(|s| {
+                    s.border_color(Theme::hairline_strong())
+                        .text_color(Theme::text_primary())
+                })
+        })
+        .child(label.into())
+}
+
+pub fn danger_btn(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(34.0))
+        .px(px(14.0))
+        .flex_shrink_0()
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(Theme::with_alpha(Theme::danger(), 0.14))
+        .border_1()
+        .border_color(Theme::with_alpha(Theme::danger(), 0.55))
+        .text_size(px(12.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(Theme::danger())
+        .cursor_pointer()
+        .hover(|s| s.bg(Theme::with_alpha(Theme::danger(), 0.24)))
+        .child(label.into())
+}
+
 pub fn obsidian_switch(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
     let track_bg = if on {
         Theme::sc_orange()
@@ -357,12 +523,32 @@ pub fn mirrored_waveform(
     gap_px: f32,
     on_seek: Option<SeekCallback>,
 ) -> Div {
+    mirrored_waveform_with_markers(id_prefix, samples, progress, height_px, gap_px, &[], on_seek)
+}
+
+pub fn mirrored_waveform_with_markers(
+    id_prefix: impl Into<SharedString>,
+    samples: &[f32],
+    progress: f32,
+    height_px: f32,
+    gap_px: f32,
+    marker_ratios: &[f32],
+    on_seek: Option<SeekCallback>,
+) -> Div {
     let prefix = id_prefix.into();
     let total = samples.len().max(1);
     let clamped = progress.clamp(0.0, 1.0);
     let upper_max = (height_px * 0.66 - 1.0).max(4.0);
     let lower_max = (height_px * 0.30 - 1.0).max(2.0);
     let reflect_played = Theme::with_alpha(Theme::sc_orange(), 0.34);
+
+    let mut marker_bins = vec![false; total];
+    for &r in marker_ratios {
+        if (0.0..=1.0).contains(&r) {
+            let bin = ((r * total as f32) as usize).min(total - 1);
+            marker_bins[bin] = true;
+        }
+    }
 
     div()
         .flex()
@@ -373,6 +559,7 @@ pub fn mirrored_waveform(
         .children(samples.iter().enumerate().map(|(i, amp)| {
             let bar_ratio = (i as f32 + 0.5) / total as f32;
             let is_played = clamped > 0.0 && (i as f32 / total as f32) <= clamped;
+            let has_marker = marker_bins[i];
             let up_h = (amp * upper_max).clamp(2.0, upper_max);
             let low_h = (amp * lower_max * 0.86).clamp(1.5, lower_max);
 
@@ -417,6 +604,17 @@ pub fn mirrored_waveform(
                         .flex()
                         .flex_col()
                         .justify_end()
+                        .items_center()
+                        .when(has_marker, |el| {
+                            el.child(
+                                div()
+                                    .w(px(3.0))
+                                    .h(px(3.0))
+                                    .mb(px(2.0))
+                                    .rounded_full()
+                                    .bg(Theme::sc_orange_bright()),
+                            )
+                        })
                         .child(upper_bar),
                 )
                 .child(div().h(px(1.5)).w_full())
@@ -451,5 +649,605 @@ pub fn eq_bars(is_playing: bool) -> Div {
                 .h(px(h))
                 .rounded(px(2.0))
                 .bg(Theme::sc_orange())
+        }))
+}
+
+pub fn empty_artwork_well(size_px: f32, radius_px: f32) -> Div {
+    div()
+        .w(px(size_px))
+        .h(px(size_px))
+        .flex_shrink_0()
+        .rounded(px(radius_px))
+        .bg(Theme::bg_well())
+        .border_1()
+        .border_color(Theme::hairline())
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px((size_px * 0.36).clamp(12.0, 22.0)))
+        .text_color(Theme::text_muted())
+        .child("♪")
+}
+
+pub fn flat_waveform(bars: usize, height_px: f32, gap_px: f32) -> Div {
+    let upper_max = (height_px * 0.66 - 1.0).max(3.0);
+    let lower_max = (height_px * 0.30 - 1.0).max(2.0);
+    div()
+        .flex()
+        .items_stretch()
+        .h(px(height_px))
+        .w_full()
+        .gap(px(gap_px))
+        .children((0..bars).map(|_| {
+            div()
+                .flex_1()
+                .min_w(px(2.0))
+                .h_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .h(px(upper_max + 1.0))
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .justify_end()
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(2.5))
+                                .rounded_t(px(1.0))
+                                .bg(Theme::hairline_strong()),
+                        ),
+                )
+                .child(div().h(px(1.5)).w_full())
+                .child(
+                    div()
+                        .h(px(lower_max + 1.0))
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .justify_start()
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(1.5))
+                                .rounded_b(px(1.0))
+                                .bg(Theme::hairline()),
+                        ),
+                )
+        }))
+}
+
+pub fn skeleton_pulse(id: impl Into<ElementId>, content: Div) -> AnimationElement<Div> {
+    content.with_animation(
+        id,
+        Animation::new(Duration::from_millis(1400))
+            .repeat_synced()
+            .with_easing(pulsating_between(0.45, 1.0))
+            .with_max_fps(30.0),
+        |el, opacity| el.opacity(opacity),
+    )
+}
+
+pub fn skeleton_box(width_px: f32, height_px: f32, radius_px: f32) -> Div {
+    div()
+        .w(px(width_px))
+        .h(px(height_px))
+        .flex_shrink_0()
+        .rounded(px(radius_px))
+        .bg(Theme::skeleton_surface())
+}
+
+pub fn skeleton_bar_pct(width_pct: f32, height_px: f32) -> Div {
+    div()
+        .w(gpui::relative(width_pct))
+        .h(px(height_px))
+        .rounded_full()
+        .bg(Theme::skeleton_bar())
+}
+
+pub fn skeleton_waveform(bars: usize, height_px: f32, gap_px: f32, seed: u64) -> Div {
+    let upper_max = (height_px * 0.66 - 1.0).max(4.0);
+    let lower_max = (height_px * 0.30 - 1.0).max(2.0);
+    let mut state = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+
+    div()
+        .flex()
+        .items_stretch()
+        .h(px(height_px))
+        .w_full()
+        .gap(px(gap_px))
+        .children((0..bars).map(|i| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let noise = ((state >> 33) as f32) / (u32::MAX as f32);
+            let t = i as f32 / bars.max(1) as f32;
+            let amp = (0.28 + 0.52 * (t * std::f32::consts::PI).sin().powf(0.8) * (0.45 + 0.55 * noise))
+                .clamp(0.16, 0.92);
+            let up_h = (amp * upper_max).clamp(2.0, upper_max);
+            let low_h = (amp * lower_max * 0.86).clamp(1.5, lower_max);
+
+            div()
+                .flex_1()
+                .min_w(px(2.0))
+                .h_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .h(px(upper_max + 1.0))
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .justify_end()
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(up_h))
+                                .rounded_t(px(1.0))
+                                .bg(Theme::skeleton_surface()),
+                        ),
+                )
+                .child(div().h(px(1.5)).w_full())
+                .child(
+                    div()
+                        .h(px(lower_max + 1.0))
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .justify_start()
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(low_h))
+                                .rounded_b(px(1.0))
+                                .bg(Theme::skeleton_reflect()),
+                        ),
+                )
+        }))
+}
+
+pub fn skeleton_spotlight() -> Div {
+    obsidian_slab()
+        .flex()
+        .flex_col()
+        .child(specular_meniscus(Theme::hairline_prism(), 18.0))
+        .child(skeleton_pulse(
+            "skel-spotlight",
+            div()
+                .p(px(22.0))
+                .flex()
+                .items_stretch()
+                .gap(px(24.0))
+                .child(skeleton_box(164.0, 164.0, 14.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .gap(px(14.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_start()
+                                .justify_between()
+                                .gap(px(16.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(14.0))
+                                        .child(skeleton_box(46.0, 46.0, 23.0))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(8.0))
+                                                .child(skeleton_bar_pct(0.28, 11.0))
+                                                .child(skeleton_bar_pct(0.58, 20.0))
+                                                .child(skeleton_bar_pct(0.42, 11.0)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .flex_shrink_0()
+                                        .child(skeleton_box(32.0, 32.0, 8.0))
+                                        .child(skeleton_box(32.0, 32.0, 8.0)),
+                                ),
+                        )
+                        .child(skeleton_waveform(64, 64.0, 2.0, 101))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(10.0))
+                                .child(hairline_h())
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(skeleton_box(190.0, 10.0, 5.0))
+                                        .child(skeleton_box(76.0, 10.0, 5.0)),
+                                ),
+                        ),
+                ),
+        ))
+}
+
+pub fn skeleton_playlist_grid(prefix: &'static str, count: usize) -> AnimationElement<Div> {
+    skeleton_pulse(
+        SharedString::from(format!("skel-pl-grid-{prefix}")),
+        skeleton_card_grid(count, 196.0),
+    )
+}
+
+pub fn skeleton_track_table(prefix: &'static str, count: usize) -> AnimationElement<Div> {
+    let table = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .px(px(12.0))
+                .pb(px(10.0))
+                .flex()
+                .items_center()
+                .gap(px(14.0))
+                .text_size(px(12.5))
+                .text_color(Theme::text_muted())
+                .child(div().w(px(36.0)).flex().justify_center().child("#"))
+                .child(div().flex_1().min_w_0().child("Track"))
+                .child(div().w(px(140.0)).child("Genre"))
+                .child(div().w(px(90.0)).flex().justify_end().child("Plays"))
+                .child(div().w(px(56.0)).flex().justify_end().child("Time"))
+                .child(div().w(px(72.0))),
+        )
+        .child(hairline_h())
+        .children((0..count).map(|i| {
+            let title_w = match i % 3 {
+                0 => 0.56,
+                1 => 0.42,
+                _ => 0.64,
+            };
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(10.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(14.0))
+                        .child(
+                            div()
+                                .w(px(36.0))
+                                .flex()
+                                .justify_center()
+                                .child(skeleton_box(16.0, 10.0, 5.0)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(12.0))
+                                .child(skeleton_box(40.0, 40.0, 8.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .child(skeleton_bar_pct(title_w, 12.5))
+                                        .child(skeleton_bar_pct(0.30, 10.0)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(140.0))
+                                .child(skeleton_box(76.0, 10.5, 5.0)),
+                        )
+                        .child(
+                            div()
+                                .w(px(90.0))
+                                .flex()
+                                .justify_end()
+                                .child(skeleton_box(44.0, 10.5, 5.0)),
+                        )
+                        .child(
+                            div()
+                                .w(px(56.0))
+                                .flex()
+                                .justify_end()
+                                .child(skeleton_box(34.0, 10.5, 5.0)),
+                        )
+                        .child(
+                            div()
+                                .w(px(72.0))
+                                .flex()
+                                .justify_end()
+                                .gap(px(4.0))
+                                .child(skeleton_box(32.0, 32.0, 8.0))
+                                .child(skeleton_box(32.0, 32.0, 8.0)),
+                        ),
+                )
+                .child(hairline_h())
+        }));
+    skeleton_pulse(SharedString::from(format!("skel-table-{prefix}")), table)
+}
+
+pub fn skeleton_sidebar_playlists(count: usize) -> AnimationElement<Div> {
+    let list = div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .children((0..count).map(|i| {
+            let title_w = if i % 2 == 0 { 0.74 } else { 0.56 };
+            div()
+                .px(px(8.0))
+                .py(px(7.0))
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(skeleton_box(30.0, 30.0, 7.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(skeleton_bar_pct(title_w, 11.5))
+                        .child(skeleton_bar_pct(0.48, 9.5)),
+                )
+        }));
+    skeleton_pulse("skel-sidebar-pl", list)
+}
+
+pub fn skeleton_inspector_queue(count: usize) -> AnimationElement<Div> {
+    let content = div()
+        .flex()
+        .flex_col()
+        .gap(px(18.0))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(skeleton_box(84.0, 11.0, 5.5))
+                .child(
+                    div()
+                        .p(px(8.0))
+                        .rounded(px(10.0))
+                        .bg(Theme::bg_row_active_bot())
+                        .border_1()
+                        .border_color(Theme::hairline())
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(skeleton_box(38.0, 38.0, 7.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(skeleton_bar_pct(0.76, 11.5))
+                                .child(skeleton_bar_pct(0.48, 9.5)),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(skeleton_box(112.0, 11.0, 5.5))
+                .children((0..count).map(|i| {
+                    let w = match i % 3 {
+                        0 => 0.72,
+                        1 => 0.58,
+                        _ => 0.66,
+                    };
+                    div()
+                        .p(px(7.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(skeleton_box(36.0, 36.0, 7.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(skeleton_bar_pct(w, 11.5))
+                                .child(skeleton_bar_pct(0.46, 9.5)),
+                        )
+                        .child(skeleton_box(30.0, 10.0, 5.0))
+                })),
+        );
+    skeleton_pulse("skel-insp-queue", content)
+}
+
+pub fn skeleton_inspector_info() -> AnimationElement<Div> {
+    let content = div()
+        .flex()
+        .flex_col()
+        .gap(px(16.0))
+        .child(
+            div()
+                .flex()
+                .justify_center()
+                .child(skeleton_box(260.0, 260.0, 14.0)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(skeleton_bar_pct(0.72, 16.0))
+                .child(skeleton_bar_pct(0.44, 12.0)),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(skeleton_box(92.0, 36.0, 18.0))
+                .child(skeleton_box(96.0, 36.0, 18.0)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .children((0..5).map(|_| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(hairline_h())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(skeleton_box(68.0, 11.0, 5.5))
+                                .child(skeleton_box(74.0, 11.0, 5.5)),
+                        )
+                })),
+        );
+    skeleton_pulse("skel-insp-info", content)
+}
+
+pub fn skeleton_stream_rows(count: usize) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .child(hairline_h())
+        .children((0..count).map(|i| {
+            let wf_bars: [f32; 22] = [
+                12.0, 18.0, 24.0, 16.0, 20.0, 28.0, 14.0, 22.0, 26.0, 15.0, 19.0, 25.0, 13.0, 21.0,
+                27.0, 17.0, 23.0, 14.0, 19.0, 22.0, 15.0, 11.0,
+            ];
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(13.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(16.0))
+                        .child(
+                            div()
+                                .w(px(56.0))
+                                .h(px(56.0))
+                                .flex_shrink_0()
+                                .rounded(px(10.0))
+                                .bg(Theme::skeleton_surface()),
+                        )
+                        .child(
+                            div()
+                                .w(px(210.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(7.0))
+                                .child(
+                                    div()
+                                        .w(px(130.0 + ((i * 19) % 55) as f32))
+                                        .h(px(12.0))
+                                        .rounded(px(5.0))
+                                        .bg(Theme::skeleton_bar()),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(96.0 + ((i * 13) % 40) as f32))
+                                        .h(px(9.0))
+                                        .rounded(px(4.0))
+                                        .bg(Theme::skeleton_reflect()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(34.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(3.0))
+                                .children(wf_bars.iter().enumerate().map(|(bi, h)| {
+                                    div()
+                                        .flex_1()
+                                        .h(px(*h * if (bi + i) % 3 == 0 { 0.8 } else { 1.0 }))
+                                        .rounded(px(2.0))
+                                        .bg(Theme::skeleton_surface())
+                                })),
+                        )
+                        .child(
+                            div()
+                                .w(px(108.0))
+                                .h(px(10.0))
+                                .rounded(px(4.0))
+                                .bg(Theme::skeleton_reflect()),
+                        ),
+                )
+                .child(hairline_h())
+        }))
+}
+
+pub fn skeleton_card_grid(count: usize, card_width: f32) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .gap(px(16.0))
+        .children((0..count).map(|_| {
+            obsidian_slab()
+                .w(px(card_width))
+                .p(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .w(px(card_width - 26.0))
+                        .h(px(card_width - 26.0))
+                        .rounded(px(12.0))
+                        .bg(Theme::skeleton_surface()),
+                )
+                .child(
+                    div()
+                        .w(px(card_width * 0.65))
+                        .h(px(12.0))
+                        .rounded(px(4.0))
+                        .bg(Theme::skeleton_bar()),
+                )
+                .child(
+                    div()
+                        .w(px(card_width * 0.42))
+                        .h(px(10.0))
+                        .rounded(px(4.0))
+                        .bg(Theme::skeleton_reflect()),
+                )
         }))
 }
