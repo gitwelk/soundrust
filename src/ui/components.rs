@@ -1,9 +1,10 @@
 use crate::artwork::{decode_embedded_image, placeholder_accent_for, placeholder_gradient_for};
 use crate::theme::Theme;
 use gpui::{
-    AnyElement, App, Bounds, Corners, Div, ElementId, FontWeight, Hsla, IntoElement, MouseButton,
-    ObjectFit, ParentElement, Pixels, Point, RenderImage, SharedString, Stateful, Styled, Window,
-    canvas, div, fill, img, linear_color_stop, linear_gradient, point, prelude::*, px, size, svg,
+    AnyElement, App, BorderStyle, Bounds, ContentMask, Corners, Div, Edges, ElementId, FontWeight,
+    Hsla, IntoElement, MouseButton, ObjectFit, ParentElement, Pixels, Point, RenderImage,
+    SharedString, Stateful, Styled, Window, canvas, div, fill, img, linear_color_stop,
+    linear_gradient, point, prelude::*, px, quad, size, svg, transparent_black,
 };
 use image::{Frame, ImageBuffer, Rgba};
 use std::cell::Cell;
@@ -281,6 +282,15 @@ pub const ICON_EXPAND: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" view
 pub const ICON_CHEVRON_DOWN: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>"##;
 pub const ICON_LYRICS: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6.5h13"/><path d="M4 12h16"/><path d="M4 17.5h9"/></svg>"##;
 
+const SPOTLIGHT_GLOW_TEX_SIZE: u32 = 256;
+const SPOTLIGHT_GLOW_TEX_MARGIN: f32 = 6.0;
+const SPOTLIGHT_BORDER_RADIUS: f32 = 180.0;
+const SPOTLIGHT_BORDER_ALPHA: f32 = 0.82;
+const SPOTLIGHT_BORDER_POWER: f32 = 2.2;
+const SPOTLIGHT_SURFACE_RADIUS: f32 = 210.0;
+const SPOTLIGHT_SURFACE_ALPHA: f32 = 0.11;
+const SPOTLIGHT_SURFACE_POWER: f32 = 2.4;
+
 fn build_radial_glow(
     size_px: u32,
     r: u8,
@@ -291,8 +301,7 @@ fn build_radial_glow(
 ) -> Arc<RenderImage> {
     let mut img = ImageBuffer::<Rgba<u8>, Vec<u8>>::new(size_px, size_px);
     let center = (size_px as f32 - 1.0) * 0.5;
-    let margin = 6.0_f32;
-    let radius = (center - margin).max(1.0);
+    let radius = (center - SPOTLIGHT_GLOW_TEX_MARGIN).max(1.0);
     let inv_r = 1.0 / radius;
     for (x, y, pixel) in img.enumerate_pixels_mut() {
         let dx = (x as f32 - center) * inv_r;
@@ -313,16 +322,53 @@ fn build_radial_glow(
     Arc::new(RenderImage::new(vec![Frame::new(img)]))
 }
 
+fn radial_glow_alpha_at(
+    sample_pt: Point<Pixels>,
+    center: Point<Pixels>,
+    draw_radius: f32,
+    peak_alpha: f32,
+    power: f32,
+) -> f32 {
+    let tex_center = (SPOTLIGHT_GLOW_TEX_SIZE as f32 - 1.0) * 0.5;
+    let effective_r = (draw_radius * ((tex_center - SPOTLIGHT_GLOW_TEX_MARGIN) / tex_center)).max(1.0);
+    let dx = f32::from(sample_pt.x) - f32::from(center.x);
+    let dy = f32::from(sample_pt.y) - f32::from(center.y);
+    let dist = (dx * dx + dy * dy).sqrt() / effective_r;
+    if dist >= 1.0 {
+        0.0
+    } else {
+        (1.0 - dist).powf(power) * peak_alpha
+    }
+}
+
 fn spotlight_border_glow() -> Arc<RenderImage> {
     static GLOW: OnceLock<Arc<RenderImage>> = OnceLock::new();
-    GLOW.get_or_init(|| build_radial_glow(256, 255, 108, 38, 0.82, 2.2))
-        .clone()
+    GLOW.get_or_init(|| {
+        build_radial_glow(
+            SPOTLIGHT_GLOW_TEX_SIZE,
+            255,
+            108,
+            38,
+            SPOTLIGHT_BORDER_ALPHA,
+            SPOTLIGHT_BORDER_POWER,
+        )
+    })
+    .clone()
 }
 
 fn spotlight_surface_glow() -> Arc<RenderImage> {
     static GLOW: OnceLock<Arc<RenderImage>> = OnceLock::new();
-    GLOW.get_or_init(|| build_radial_glow(256, 255, 138, 76, 0.11, 2.4))
-        .clone()
+    GLOW.get_or_init(|| {
+        build_radial_glow(
+            SPOTLIGHT_GLOW_TEX_SIZE,
+            255,
+            138,
+            76,
+            SPOTLIGHT_SURFACE_ALPHA,
+            SPOTLIGHT_SURFACE_POWER,
+        )
+    })
+    .clone()
 }
 
 pub fn spotlight_card(
@@ -352,20 +398,120 @@ pub fn spotlight_card(
                     |bounds, _, _| bounds,
                     move |bounds: Bounds<Pixels>, _, window, _| {
                         if let Some(pos) = pointer_pos {
-                            let r = px(180.0);
-                            let img_bounds = Bounds::centered_at(pos, size(r * 2.0, r * 2.0));
+                            let x = f32::from(bounds.origin.x);
+                            let y = f32::from(bounds.origin.y);
+                            let w = f32::from(bounds.size.width);
+                            let h = f32::from(bounds.size.height);
+                            let r_corner = radius_px.min(w * 0.5).min(h * 0.5).max(0.0);
+                            let strip_t = 2.0_f32.min(w * 0.5).min(h * 0.5).max(1.0);
+                            let draw_r = px(SPOTLIGHT_BORDER_RADIUS);
+                            let img_bounds =
+                                Bounds::centered_at(pos, size(draw_r * 2.0, draw_r * 2.0));
                             let safe_bounds = Bounds::new(
                                 point(img_bounds.origin.x + px(3.0), img_bounds.origin.y + px(3.0)),
-                                size(img_bounds.size.width - px(6.0), img_bounds.size.height - px(6.0)),
+                                size(
+                                    img_bounds.size.width - px(6.0),
+                                    img_bounds.size.height - px(6.0),
+                                ),
                             );
-                            let _ = window.paint_image(
-                                bounds.intersect(&safe_bounds),
-                                img_bounds,
-                                Corners::all(px(0.0)),
-                                border_glow.clone(),
-                                0,
-                                false,
-                            );
+
+                            let edge_w = (w - 2.0 * r_corner).max(0.0);
+                            let edge_h = (h - 2.0 * r_corner).max(0.0);
+                            let strips = [
+                                Bounds::new(
+                                    point(px(x + r_corner), px(y)),
+                                    size(px(edge_w), px(strip_t)),
+                                ),
+                                Bounds::new(
+                                    point(px(x + r_corner), px(y + h - strip_t)),
+                                    size(px(edge_w), px(strip_t)),
+                                ),
+                                Bounds::new(
+                                    point(px(x), px(y + r_corner)),
+                                    size(px(strip_t), px(edge_h)),
+                                ),
+                                Bounds::new(
+                                    point(px(x + w - strip_t), px(y + r_corner)),
+                                    size(px(strip_t), px(edge_h)),
+                                ),
+                            ];
+                            for strip in strips {
+                                let clip = strip.intersect(&safe_bounds);
+                                if clip.size.width > px(0.0) && clip.size.height > px(0.0) {
+                                    let _ = window.paint_image(
+                                        clip,
+                                        img_bounds,
+                                        Corners::all(px(0.0)),
+                                        border_glow.clone(),
+                                        0,
+                                        false,
+                                    );
+                                }
+                            }
+
+                            if r_corner > 0.0 {
+                                let arc_offset = r_corner * (1.0 - std::f32::consts::FRAC_1_SQRT_2);
+                                let corners = [
+                                    (
+                                        Bounds::new(point(px(x), px(y)), size(px(r_corner), px(r_corner))),
+                                        point(px(x + arc_offset), px(y + arc_offset)),
+                                    ),
+                                    (
+                                        Bounds::new(
+                                            point(px(x + w - r_corner), px(y)),
+                                            size(px(r_corner), px(r_corner)),
+                                        ),
+                                        point(px(x + w - arc_offset), px(y + arc_offset)),
+                                    ),
+                                    (
+                                        Bounds::new(
+                                            point(px(x + w - r_corner), px(y + h - r_corner)),
+                                            size(px(r_corner), px(r_corner)),
+                                        ),
+                                        point(px(x + w - arc_offset), px(y + h - arc_offset)),
+                                    ),
+                                    (
+                                        Bounds::new(
+                                            point(px(x), px(y + h - r_corner)),
+                                            size(px(r_corner), px(r_corner)),
+                                        ),
+                                        point(px(x + arc_offset), px(y + h - arc_offset)),
+                                    ),
+                                ];
+                                let corner_radii = Corners::all(px(r_corner));
+                                for (corner_mask, sample_pt) in corners {
+                                    let alpha = radial_glow_alpha_at(
+                                        sample_pt,
+                                        pos,
+                                        SPOTLIGHT_BORDER_RADIUS,
+                                        SPOTLIGHT_BORDER_ALPHA,
+                                        SPOTLIGHT_BORDER_POWER,
+                                    );
+                                    if alpha > 0.002 {
+                                        let glow_color = gpui::Rgba {
+                                            r: 1.0,
+                                            g: 108.0 / 255.0,
+                                            b: 38.0 / 255.0,
+                                            a: alpha,
+                                        };
+                                        window.with_content_mask(
+                                            Some(ContentMask {
+                                                bounds: corner_mask,
+                                            }),
+                                            |window| {
+                                                window.paint_quad(quad(
+                                                    bounds,
+                                                    corner_radii,
+                                                    transparent_black(),
+                                                    Edges::all(px(strip_t)),
+                                                    glow_color,
+                                                    BorderStyle::Solid,
+                                                ));
+                                            },
+                                        );
+                                    }
+                                }
+                            }
                         }
                     },
                 )
@@ -392,7 +538,7 @@ pub fn spotlight_card(
                                 if let Some(pos) = pointer_pos
                                     && bounds.contains(&pos)
                                 {
-                                    let r = px(210.0);
+                                    let r = px(SPOTLIGHT_SURFACE_RADIUS);
                                     let img_bounds =
                                         Bounds::centered_at(pos, size(r * 2.0, r * 2.0));
                                     let safe_bounds = Bounds::new(
@@ -405,10 +551,33 @@ pub fn spotlight_card(
                                             img_bounds.size.height - px(6.0),
                                         ),
                                     );
+                                    let visible = bounds.intersect(&safe_bounds);
+                                    let eps = px(0.5);
+                                    let at_left = visible.origin.x <= bounds.origin.x + eps;
+                                    let at_top = visible.origin.y <= bounds.origin.y + eps;
+                                    let at_right = visible.origin.x + visible.size.width
+                                        >= bounds.origin.x + bounds.size.width - eps;
+                                    let at_bottom = visible.origin.y + visible.size.height
+                                        >= bounds.origin.y + bounds.size.height - eps;
+                                    let corner_r = px(inner_radius);
+                                    let corner_radii = Corners {
+                                        top_left: if at_left && at_top { corner_r } else { px(0.0) },
+                                        top_right: if at_right && at_top { corner_r } else { px(0.0) },
+                                        bottom_right: if at_right && at_bottom {
+                                            corner_r
+                                        } else {
+                                            px(0.0)
+                                        },
+                                        bottom_left: if at_left && at_bottom {
+                                            corner_r
+                                        } else {
+                                            px(0.0)
+                                        },
+                                    };
                                     let _ = window.paint_image(
-                                        bounds.intersect(&safe_bounds),
+                                        visible,
                                         img_bounds,
-                                        Corners::all(px(0.0)),
+                                        corner_radii,
                                         surface_glow.clone(),
                                         0,
                                         false,

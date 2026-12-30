@@ -184,13 +184,14 @@ impl SoundrustApp {
                                     img(banner_img)
                                         .size_full()
                                         .object_fit(ObjectFit::Cover)
-                                        .rounded_b(px(17.0)),
+                                        .rounded(px(17.0)),
                                 ),
                         )
                     })
                     .child(
                         div()
                             .relative()
+                            .rounded_b(px(17.0))
                             .p(px(26.0))
                             .bg(linear_gradient(
                                 135.0,

@@ -889,7 +889,12 @@ impl SoundrustApp {
         true
     }
 
-    pub(crate) fn render_ambient_wash(&self, alpha_primary: f32, alpha_secondary: f32) -> Div {
+    pub(crate) fn render_ambient_wash(
+        &self,
+        alpha_primary: f32,
+        alpha_secondary: f32,
+        radius_px: f32,
+    ) -> Div {
         let c0 = Theme::with_alpha(self.display_palette[0], alpha_primary);
         let c1 = Theme::with_alpha(self.display_palette[1], alpha_secondary);
         let zero0 = Theme::with_alpha(self.display_palette[0], 0.0);
@@ -897,17 +902,22 @@ impl SoundrustApp {
         div()
             .absolute()
             .inset_0()
+            .rounded(px(radius_px))
             .bg(linear_gradient(
                 115.0,
                 linear_color_stop(c0, 0.0),
                 linear_color_stop(zero0, 0.56),
             ))
             .child(
-                div().absolute().inset_0().bg(linear_gradient(
-                    245.0,
-                    linear_color_stop(c1, 0.0),
-                    linear_color_stop(zero1, 0.52),
-                )),
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(radius_px))
+                    .bg(linear_gradient(
+                        245.0,
+                        linear_color_stop(c1, 0.0),
+                        linear_color_stop(zero1, 0.52),
+                    )),
             )
     }
 
@@ -5920,6 +5930,7 @@ impl SoundrustApp {
                 };
                 let list_for_play = all_tracks_rc;
                 let track_open = track.clone();
+                let track_play_id = track.id;
                 let track_like = track.clone();
                 let track_repost = track.clone();
                 let track_add_pl = track.clone();
@@ -6022,7 +6033,7 @@ impl SoundrustApp {
                     .relative()
                     .flex()
                     .flex_col()
-                    .child(self.render_ambient_wash(0.24, 0.14))
+                    .child(self.render_ambient_wash(0.24, 0.14, 17.0))
                     .child(specular_meniscus(rim, 18.0))
                     .child(
                         div()
@@ -6060,21 +6071,16 @@ impl SoundrustApp {
                                                             )
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
-                                                                    if list_for_play.is_empty() {
-                                                                        return;
-                                                                    }
                                                                     if this
                                                                         .current_track
                                                                         .as_ref()
                                                                         .map(|t| t.id)
-                                                                        == Some(
-                                                                            list_for_play
-                                                                                [featured_idx]
-                                                                                .id,
-                                                                        )
+                                                                        == Some(track_play_id)
                                                                     {
                                                                         this.toggle_play_pause();
-                                                                    } else {
+                                                                    } else if !list_for_play
+                                                                        .is_empty()
+                                                                    {
                                                                         this.play_track_from_list(
                                                                             list_for_play.to_vec(),
                                                                             featured_idx,
@@ -8431,7 +8437,7 @@ impl SoundrustApp {
                                                     this.toggle_play_pause();
                                                     cx.notify();
                                                 }))
-                                                .child(self.render_ambient_wash(0.22, 0.12))
+                                                .child(self.render_ambient_wash(0.22, 0.12, 13.0))
                                                 .child(
                                                     div()
                                                         .relative()
@@ -9200,7 +9206,7 @@ impl SoundrustApp {
             .flex()
             .flex_col()
             .when(track.is_some(), |el| {
-                el.child(self.render_ambient_wash(0.20, 0.10))
+                el.child(self.render_ambient_wash(0.20, 0.10, 21.0))
             })
             .child(specular_meniscus(rim, 28.0))
             .child(

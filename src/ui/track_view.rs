@@ -143,21 +143,27 @@ impl SoundrustApp {
                     div()
                         .absolute()
                         .inset_0()
+                        .rounded(px(17.0))
                         .opacity(0.18)
                         .child(
                             img(bg_img)
                                 .size_full()
-                                .object_fit(ObjectFit::Cover),
+                                .object_fit(ObjectFit::Cover)
+                                .rounded(px(17.0)),
                         ),
                 )
             })
-            .child(self.render_ambient_wash(0.28, 0.16))
+            .child(self.render_ambient_wash(0.28, 0.16, 17.0))
             .child(
-                div().absolute().inset_0().bg(linear_gradient(
-                    180.0,
-                    linear_color_stop(rgba(0x09090d44), 0.0),
-                    linear_color_stop(rgba(0x0f0f14e8), 1.0),
-                )),
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(17.0))
+                    .bg(linear_gradient(
+                        180.0,
+                        linear_color_stop(rgba(0x09090d44), 0.0),
+                        linear_color_stop(rgba(0x0f0f14e8), 1.0),
+                    )),
             )
             .child(specular_meniscus(rim, 18.0))
             .child(
