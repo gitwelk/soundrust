@@ -1,0 +1,39 @@
+# Maintainer: gitwelk <https://github.com/gitwelk/soundrust>
+pkgname=soundrust-bin
+pkgver=__VERSION__
+pkgrel=1
+pkgdesc="Lightweight cross-platform SoundCloud desktop client built with Rust and GPUI"
+arch=('x86_64')
+url="https://github.com/gitwelk/soundrust"
+license=('GPL-3.0-only')
+depends=(
+  'mpv'
+  'glibc'
+  'vulkan-icd-loader'
+  'wayland'
+  'libxcb'
+  'libxkbcommon'
+  'libxkbcommon-x11'
+  'fontconfig'
+  'freetype2'
+)
+optdepends=(
+  'python: Import browser session cookies'
+  'libsecret: Decrypt Chromium cookies on Linux'
+  'openssl: Decrypt Chromium cookies on Linux'
+)
+provides=('soundrust')
+conflicts=('soundrust' 'soundrust-git')
+source=("https://github.com/gitwelk/soundrust/releases/download/v${pkgver}/soundrust-v${pkgver}-x86_64-linux.tar.gz")
+sha256sums=('__SHA256__')
+
+package() {
+  cd "${srcdir}/soundrust-v${pkgver}-x86_64-linux"
+  install -Dm755 "soundrust" "${pkgdir}/usr/bin/soundrust"
+  install -Dm644 "soundrust.desktop" "${pkgdir}/usr/share/applications/soundrust.desktop"
+  install -Dm644 "icons/soundrust-icon-128.png" "${pkgdir}/usr/share/icons/hicolor/128x128/apps/soundrust.png"
+  install -Dm644 "icons/soundrust-icon-256.png" "${pkgdir}/usr/share/icons/hicolor/256x256/apps/soundrust.png"
+  install -Dm644 "icons/soundrust-icon-512.png" "${pkgdir}/usr/share/icons/hicolor/512x512/apps/soundrust.png"
+  install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 "README.md" "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+}

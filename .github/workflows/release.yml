@@ -1,0 +1,217 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0). Defaults to Cargo.toml version."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  NFPM_VERSION: "2.43.0"
+  RUST_VERSION: "1.101.0"
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve version
+        id: resolve
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${{ github.ref_name }}"
+          else
+            CARGO_VERSION="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')"
+            TAG="v${CARGO_VERSION}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Resolved TAG=${TAG}, VERSION=${VERSION}"
+
+  build-linux:
+    needs: meta
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libfreetype6-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
+            libwayland-dev libvulkan-dev
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Install nFPM
+        run: |
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" \
+            | tar -xz -C /tmp nfpm
+          sudo install -m 0755 /tmp/nfpm /usr/local/bin/nfpm
+          rm -f /tmp/nfpm
+          nfpm --version
+
+      - name: Build portable tarball
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          mkdir -p dist
+          STAGE="dist/soundrust-${TAG}-x86_64-linux"
+          mkdir -p "${STAGE}/icons"
+          install -m 0755 target/release/soundrust "${STAGE}/soundrust"
+          install -m 0644 assets/soundrust.desktop "${STAGE}/soundrust.desktop"
+          install -m 0644 assets/icons/soundrust-icon-128.png "${STAGE}/icons/"
+          install -m 0644 assets/icons/soundrust-icon-256.png "${STAGE}/icons/"
+          install -m 0644 assets/icons/soundrust-icon-512.png "${STAGE}/icons/"
+          install -m 0644 LICENSE "${STAGE}/LICENSE"
+          install -m 0644 README.md "${STAGE}/README.md"
+          tar -C dist -czf "dist/soundrust-${TAG}-x86_64-linux.tar.gz" "soundrust-${TAG}-x86_64-linux"
+          rm -rf "${STAGE}"
+
+      - name: Build deb, rpm, and Arch Linux packages
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          nfpm package --packager deb --config packaging/nfpm.yaml --target "dist/soundrust_${VERSION}-1_amd64.deb"
+          nfpm package --packager rpm --config packaging/nfpm.yaml --target "dist/soundrust-${VERSION}-1.x86_64.rpm"
+          nfpm package --packager archlinux --config packaging/nfpm.yaml --target "dist/soundrust-${VERSION}-1-x86_64.pkg.tar.zst"
+          ls -lh dist/
+
+      - name: Prepare Arch PKGBUILD
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          TARBALL_SHA="$(sha256sum "dist/soundrust-${TAG}-x86_64-linux.tar.gz" | awk '{print $1}')"
+          sed -e "s/__VERSION__/${VERSION}/g" -e "s/__SHA256__/${TARBALL_SHA}/g" \
+            packaging/arch/PKGBUILD > dist/PKGBUILD
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: dist/*
+          if-no-files-found: error
+
+  build-windows:
+    needs: meta
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package Windows zip
+        shell: pwsh
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          $stage = "dist/soundrust-$env:TAG-x86_64-windows"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target/release/soundrust.exe $stage/
+          Copy-Item assets/icons/soundrust.ico $stage/
+          Copy-Item LICENSE $stage/
+          Copy-Item README.md $stage/
+          $zip = "dist/soundrust-$env:TAG-x86_64-windows.zip"
+          Compress-Archive -Path $stage -DestinationPath $zip -Force
+          Remove-Item -Recurse -Force $stage
+          Get-Item $zip | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-packages
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    needs: [meta, build-linux, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Include installer scripts
+        run: |
+          install -m 0755 scripts/install.sh dist/install.sh
+          install -m 0644 scripts/install.ps1 dist/install.ps1
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          LC_ALL=C ls -1 | grep -v '^SHA256SUMS\.txt$' | sort | xargs sha256sum > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create release notes
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          cat <<EOF > release-notes.md
+          ### Quick Install (SHA-256 verified)
+
+          **Linux** (auto-detects Arch, Debian/Ubuntu, Fedora, openSUSE, or installs portable build):
+          \`\`\`bash
+          curl -fsSL https://raw.githubusercontent.com/gitwelk/soundrust/main/scripts/install.sh | bash
+          \`\`\`
+
+          **Windows** (PowerShell, no admin required):
+          \`\`\`powershell
+          irm https://raw.githubusercontent.com/gitwelk/soundrust/main/scripts/install.ps1 | iex
+          \`\`\`
+
+          ### Packages
+
+          | Platform / Distro | File | Install |
+          | --- | --- | --- |
+          | Arch Linux / CachyOS / Manjaro | \`soundrust-${VERSION}-1-x86_64.pkg.tar.zst\` | \`sudo pacman -U soundrust-${VERSION}-1-x86_64.pkg.tar.zst\` |
+          | Debian / Ubuntu / Mint / Pop!_OS | \`soundrust_${VERSION}-1_amd64.deb\` | \`sudo apt install ./soundrust_${VERSION}-1_amd64.deb\` |
+          | Fedora / RHEL / Nobara | \`soundrust-${VERSION}-1.x86_64.rpm\` | \`sudo dnf install ./soundrust-${VERSION}-1.x86_64.rpm\` |
+          | openSUSE | \`soundrust-${VERSION}-1.x86_64.rpm\` | \`sudo zypper install --allow-unsigned-rpm ./soundrust-${VERSION}-1.x86_64.rpm\` |
+          | Generic Linux (x86_64) | \`soundrust-${TAG}-x86_64-linux.tar.gz\` | Portable archive + desktop entry + icons |
+          | Windows (x86_64) | \`soundrust-${TAG}-x86_64-windows.zip\` | Extract and run \`soundrust.exe\` |
+          | Checksums | \`SHA256SUMS.txt\` | \`sha256sum -c SHA256SUMS.txt --ignore-missing\` |
+
+          > Runtime dependency: [\`mpv\`](https://mpv.io) must be available on \`PATH\` for audio playback.
+          EOF
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.meta.outputs.tag }}
+          name: Soundrust ${{ needs.meta.outputs.tag }}
+          body_path: release-notes.md
+          generate_release_notes: true
+          files: dist/*
