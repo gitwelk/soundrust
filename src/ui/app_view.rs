@@ -12,11 +12,12 @@ use crate::oauth::{self, OAuthTokenSet, SOUNDCLOUD_APPS_URL, SOUNDCLOUD_SIGNIN_U
 use crate::soundcloud::{SoundCloudClient, fetch_waveform, looks_like_soundcloud_url};
 use crate::theme::Theme;
 use crate::ui::components::{
-    ICON_NEXT, ICON_PREV, ICON_REPEAT, ICON_REPEAT_ONE, ICON_SHUFFLE, SeekCallback, artist_avatar,
-    brand_mark, cover_art, eq_bars, filter_pill, hairline_h, hairline_v, mirrored_waveform,
-    obsidian_btn, obsidian_icon_btn, obsidian_prism, obsidian_slab, obsidian_svg_btn,
-    obsidian_switch, obsidian_well, play_orb, primary_cta_btn, skeleton_card_grid,
-    skeleton_stream_rows, specular_meniscus, toggle_action_btn, verified_mark,
+    ICON_DISCOVER, ICON_FOLLOWING, ICON_HISTORY, ICON_LIKES, ICON_NEXT, ICON_PLAYLISTS, ICON_PREV,
+    ICON_REPEAT, ICON_REPEAT_ONE, ICON_SEARCH, ICON_SETTINGS, ICON_SHUFFLE, SeekCallback,
+    artist_avatar, brand_mark, cover_art, eq_bars, filter_pill, hairline_h, hairline_v,
+    mirrored_waveform, obsidian_btn, obsidian_icon_btn, obsidian_prism, obsidian_slab,
+    obsidian_svg_btn, obsidian_switch, obsidian_well, play_orb, primary_cta_btn,
+    skeleton_card_grid, skeleton_stream_rows, specular_meniscus, toggle_action_btn, verified_mark,
 };
 use crate::ui::window_chrome::{
     apply_window_drag, block_window_drag, client_tiling, configure_window_chrome,
@@ -27,7 +28,7 @@ use crate::ui::window_chrome::wrap_with_window_frame;
 use gpui::{
     App, ClipboardItem, Context, Div, FocusHandle, Focusable, FontWeight, Hsla, IntoElement,
     KeyDownEvent, MouseButton, ParentElement, Render, SharedString, Styled, Window, div,
-    linear_color_stop, linear_gradient, prelude::*, px,
+    linear_color_stop, linear_gradient, prelude::*, px, svg,
 };
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -3553,14 +3554,14 @@ impl SoundrustApp {
         left_controls: Option<Div>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let nav_items = [
-            (NavTab::Discover, "◈", "Discover"),
-            (NavTab::Playlists, "☰", "Playlists"),
-            (NavTab::Likes, "♥", "Likes"),
-            (NavTab::Following, "◉", "Following"),
-            (NavTab::History, "◷", "History"),
-            (NavTab::Search, "⌕", "Search"),
-            (NavTab::Settings, "⚙", "Settings"),
+        let nav_items: [(NavTab, &'static [u8], &'static str); 7] = [
+            (NavTab::Discover, ICON_DISCOVER, "Discover"),
+            (NavTab::Playlists, ICON_PLAYLISTS, "Playlists"),
+            (NavTab::Likes, ICON_LIKES, "Likes"),
+            (NavTab::Following, ICON_FOLLOWING, "Following"),
+            (NavTab::History, ICON_HISTORY, "History"),
+            (NavTab::Search, ICON_SEARCH, "Search"),
+            (NavTab::Settings, ICON_SETTINGS, "Settings"),
         ];
         let active_tab = self.active_tab;
         let playlists = self.playlists.clone();
@@ -3669,7 +3670,14 @@ impl SoundrustApp {
                                     .gap(px(8.0))
                                     .text_size(px(13.0))
                                     .text_color(Theme::text_secondary())
-                                    .child("⌕")
+                                    .child(
+                                        svg()
+                                            .data(ICON_SEARCH)
+                                            .w(px(15.0))
+                                            .h(px(15.0))
+                                            .flex_shrink_0()
+                                            .text_color(Theme::text_secondary()),
+                                    )
                                     .child("Quick search"),
                             )
                             .child(
@@ -3756,15 +3764,22 @@ impl SoundrustApp {
                                             .child(
                                                 div()
                                                     .w(px(18.0))
+                                                    .h(px(18.0))
+                                                    .flex_shrink_0()
                                                     .flex()
+                                                    .items_center()
                                                     .justify_center()
-                                                    .text_size(px(14.0))
-                                                    .text_color(if is_active {
-                                                        Theme::sc_orange()
-                                                    } else {
-                                                        Theme::text_secondary()
-                                                    })
-                                                    .child(icon),
+                                                    .child(
+                                                        svg()
+                                                            .data(icon)
+                                                            .w(px(18.0))
+                                                            .h(px(18.0))
+                                                            .text_color(if is_active {
+                                                                Theme::sc_orange()
+                                                            } else {
+                                                                Theme::text_secondary()
+                                                            }),
+                                                    ),
                                             )
                                             .child(
                                                 div()
@@ -3975,13 +3990,12 @@ impl SoundrustApp {
                             ),
                     )
                     .child(
-                        obsidian_icon_btn("sidebar-account-settings", "⚙", false).on_click(
-                            cx.listener(|this, _, _, cx| {
+                        obsidian_svg_btn("sidebar-account-settings", ICON_SETTINGS, 16.0, false)
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 this.navigate_to(NavTab::Settings, None, true);
                                 cx.stop_propagation();
                                 cx.notify();
-                            }),
-                        ),
+                            })),
                     ),
             )
     }
@@ -6272,14 +6286,16 @@ impl SoundrustApp {
                                         cx.notify();
                                     }))
                                     .child(
-                                        div()
-                                            .text_size(px(16.0))
+                                        svg()
+                                            .data(ICON_SEARCH)
+                                            .w(px(16.0))
+                                            .h(px(16.0))
+                                            .flex_shrink_0()
                                             .text_color(if search_focused {
                                                 Theme::sc_orange()
                                             } else {
                                                 Theme::text_secondary()
-                                            })
-                                            .child("⌕"),
+                                            }),
                                     )
                                     .child(
                                         div()
