@@ -1,10 +1,11 @@
 use crate::artwork::{decode_embedded_image, placeholder_accent_for, placeholder_gradient_for};
 use crate::theme::Theme;
 use gpui::{
-    AnyElement, App, Div, ElementId, FontWeight, Hsla, IntoElement, MouseButton, ObjectFit,
-    ParentElement, RenderImage, SharedString, Stateful, Styled, Window, div, img,
-    linear_color_stop, linear_gradient, prelude::*, px, svg,
+    AnyElement, App, Bounds, Corners, Div, ElementId, FontWeight, Hsla, IntoElement, MouseButton,
+    ObjectFit, ParentElement, Pixels, Point, RenderImage, SharedString, Stateful, Styled, Window,
+    canvas, div, img, linear_color_stop, linear_gradient, prelude::*, px, size, svg,
 };
+use image::{Frame, ImageBuffer, Rgba};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
@@ -269,6 +270,128 @@ pub const ICON_FOLLOWING: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" v
 pub const ICON_HISTORY: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3.4 12a8.6 8.6 0 1 0 2.52-6.08L3.4 8.5"/><path d="M3.4 4.1v4.4h4.4"/><path d="M12 7.5v4.5l3 1.8"/></svg>"##;
 pub const ICON_SEARCH: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.8" cy="10.8" r="7.2"/><path d="M20.2 20.2l-4.1-4.1"/></svg>"##;
 pub const ICON_SETTINGS: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="2.7"/><path d="M18.66 14.7a1.49 1.49 0 0 0 .3 1.64l.05.05a1.8 1.8 0 0 1-2.55 2.55l-.05-.05a1.49 1.49 0 0 0-1.64-.3 1.49 1.49 0 0 0-.9 1.36v.15a1.8 1.8 0 0 1-3.6 0v-.08a1.49 1.49 0 0 0-.97-1.36 1.49 1.49 0 0 0-1.64.3l-.05.05a1.8 1.8 0 0 1-2.55-2.55l.05-.05a1.49 1.49 0 0 0 .3-1.64 1.49 1.49 0 0 0-1.36-.9h-.15a1.8 1.8 0 0 1 0-3.6h.08a1.49 1.49 0 0 0 1.36-.97 1.49 1.49 0 0 0-.3-1.64l-.05-.05a1.8 1.8 0 0 1 2.55-2.55l.05.05a1.49 1.49 0 0 0 1.64.3h.07a1.49 1.49 0 0 0 .9-1.36v-.15a1.8 1.8 0 0 1 3.6 0v.08a1.49 1.49 0 0 0 .9 1.36 1.49 1.49 0 0 0 1.64-.3l.05-.05a1.8 1.8 0 0 1 2.55 2.55l-.05.05a1.49 1.49 0 0 0-.3 1.64v.07a1.49 1.49 0 0 0 1.36.9h.15a1.8 1.8 0 0 1 0 3.6h-.08a1.49 1.49 0 0 0-1.36.9z"/></svg>"##;
+pub const ICON_AUTH: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="14.5" r="4.2"/><path d="M11 11.5L19.5 3"/><path d="M16.5 6l2.5 2.5"/><path d="M13.8 8.7l2 2"/></svg>"##;
+pub const ICON_ARROW_LEFT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5"/><path d="M11 6l-6 6 6 6"/></svg>"##;
+pub const ICON_ARROW_RIGHT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M13 6l6 6-6 6"/></svg>"##;
+pub const ICON_EXTERNAL: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17L17 7"/><path d="M9 7h8v8"/></svg>"##;
+
+fn build_radial_glow(
+    size_px: u32,
+    r: u8,
+    g: u8,
+    b: u8,
+    peak_alpha: f32,
+    power: f32,
+) -> Arc<RenderImage> {
+    let mut img = ImageBuffer::<Rgba<u8>, Vec<u8>>::new(size_px, size_px);
+    let center = (size_px as f32 - 1.0) * 0.5;
+    let inv_r = 1.0 / center;
+    for (x, y, pixel) in img.enumerate_pixels_mut() {
+        let dx = (x as f32 - center) * inv_r;
+        let dy = (y as f32 - center) * inv_r;
+        let dist = (dx * dx + dy * dy).sqrt().min(1.0);
+        let alpha = ((1.0 - dist).powf(power) * peak_alpha * 255.0).round() as u8;
+        // RenderImage expects BGRA byte order.
+        *pixel = Rgba([b, g, r, alpha]);
+    }
+    Arc::new(RenderImage::new(vec![Frame::new(img)]))
+}
+
+fn spotlight_border_glow() -> Arc<RenderImage> {
+    static GLOW: OnceLock<Arc<RenderImage>> = OnceLock::new();
+    GLOW.get_or_init(|| build_radial_glow(256, 255, 108, 38, 0.82, 2.2))
+        .clone()
+}
+
+fn spotlight_surface_glow() -> Arc<RenderImage> {
+    static GLOW: OnceLock<Arc<RenderImage>> = OnceLock::new();
+    GLOW.get_or_init(|| build_radial_glow(256, 255, 138, 76, 0.11, 2.4))
+        .clone()
+}
+
+pub fn spotlight_card(
+    id: impl Into<SharedString>,
+    pointer_pos: Option<Point<Pixels>>,
+    radius_px: f32,
+    content: impl IntoElement,
+) -> Stateful<Div> {
+    let id = id.into();
+    let group_name = id.clone();
+    let inner_radius = (radius_px - 1.0).max(0.0);
+    let border_glow = spotlight_border_glow();
+    let surface_glow = spotlight_surface_glow();
+
+    div()
+        .id(id)
+        .group(group_name)
+        .relative()
+        .p(px(1.0))
+        .rounded(px(radius_px))
+        .bg(Theme::hairline_strong())
+        .overflow_hidden()
+        .cursor_pointer()
+        .child(
+            div().absolute().inset_0().child(
+                canvas(
+                    |bounds, _, _| bounds,
+                    move |bounds: Bounds<Pixels>, _, window, _| {
+                        if let Some(pos) = pointer_pos {
+                            let r = px(180.0);
+                            let img_bounds = Bounds::centered_at(pos, size(r * 2.0, r * 2.0));
+                            let _ = window.paint_image(
+                                bounds,
+                                img_bounds,
+                                Corners::all(px(radius_px)),
+                                border_glow.clone(),
+                                0,
+                                false,
+                            );
+                        }
+                    },
+                )
+                .size_full(),
+            ),
+        )
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .h_full()
+                .rounded(px(inner_radius))
+                .bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(Theme::bg_slab_top(), 0.0),
+                    linear_color_stop(Theme::bg_slab_bot(), 1.0),
+                ))
+                .overflow_hidden()
+                .child(
+                    div().absolute().inset_0().child(
+                        canvas(
+                            |bounds, _, _| bounds,
+                            move |bounds: Bounds<Pixels>, _, window, _| {
+                                if let Some(pos) = pointer_pos
+                                    && bounds.contains(&pos)
+                                {
+                                    let r = px(210.0);
+                                    let img_bounds =
+                                        Bounds::centered_at(pos, size(r * 2.0, r * 2.0));
+                                    let _ = window.paint_image(
+                                        bounds,
+                                        img_bounds,
+                                        Corners::all(px(inner_radius)),
+                                        surface_glow.clone(),
+                                        0,
+                                        false,
+                                    );
+                                }
+                            },
+                        )
+                        .size_full(),
+                    ),
+                )
+                .child(div().relative().w_full().h_full().child(content)),
+        )
+}
 
 pub fn play_orb(id: impl Into<ElementId>, is_playing: bool, size_px: f32) -> Stateful<Div> {
     let icon = if is_playing { ICON_PAUSE } else { ICON_PLAY };

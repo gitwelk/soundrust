@@ -15,6 +15,11 @@ pub enum NavTab {
     Settings,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsSection {
+    Auth,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NavRoute {
     Discover,
@@ -28,6 +33,7 @@ pub enum NavRoute {
     PlaylistDetail(u64),
     Queue,
     Settings,
+    SettingsSection(SettingsSection),
 }
 
 impl NavRoute {
@@ -42,7 +48,7 @@ impl NavRoute {
             Self::History => NavTab::History,
             Self::Playlists | Self::PlaylistDetail(_) => NavTab::Playlists,
             Self::Queue => NavTab::Queue,
-            Self::Settings => NavTab::Settings,
+            Self::Settings | Self::SettingsSection(_) => NavTab::Settings,
         }
     }
 }

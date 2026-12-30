@@ -1,15 +1,15 @@
 use crate::artwork::{ArtworkCache, CachedArtwork, fetch_and_decode, placeholder_accent_for};
 use crate::audio::{AudioEngine, AudioEvent};
 use crate::browser_session::{self, ImportedSession};
-use crate::config::{config_path, load_config, save_config};
+use crate::config::{load_config, save_config};
 use crate::models::{
     AppConfig, ArtistTab, AuthMode, AuthStatus, CHART_GENRES, ChartKind, Comment, CommentSort,
     LibrarySnapshot, LikesTab, NavRoute, NavTab, PagedResult, PlaybackStatus, PlayerSnapshot,
-    Playlist, RecentSearchItem, RepeatMode, ResolvedResource, SearchTab, Track, UserProfile,
-    UserSummary, WaveformData, compact_playlist_for_recent, format_seconds, push_recent_query,
-    push_recent_search_item,
+    Playlist, RecentSearchItem, RepeatMode, ResolvedResource, SearchTab, SettingsSection, Track,
+    UserProfile, UserSummary, WaveformData, compact_playlist_for_recent, format_seconds,
+    push_recent_query, push_recent_search_item,
 };
-use crate::oauth::{self, OAuthTokenSet, SOUNDCLOUD_APPS_URL, SOUNDCLOUD_SIGNIN_URL};
+use crate::oauth::{self, OAuthTokenSet};
 use crate::soundcloud::{SoundCloudClient, fetch_waveform, looks_like_soundcloud_url};
 use crate::theme::Theme;
 use crate::ui::components::{
@@ -17,9 +17,10 @@ use crate::ui::components::{
     ICON_REPEAT, ICON_REPEAT_ONE, ICON_SEARCH, ICON_SETTINGS, ICON_SHUFFLE, SeekCallback,
     artist_avatar, brand_mark, cover_art, eq_bars, filter_pill, hairline_h, hairline_v,
     mirrored_waveform, obsidian_btn, obsidian_icon_btn, obsidian_prism, obsidian_slab,
-    obsidian_svg_btn, obsidian_switch, obsidian_well, play_orb, primary_cta_btn,
-    skeleton_card_grid, skeleton_stream_rows, specular_meniscus, toggle_action_btn, verified_mark,
+    obsidian_svg_btn, obsidian_well, play_orb, primary_cta_btn, skeleton_card_grid,
+    skeleton_stream_rows, specular_meniscus, toggle_action_btn, verified_mark,
 };
+use crate::ui::settings_view::AuthMethodTab;
 use crate::ui::window_chrome::{
     apply_window_drag, block_window_drag, client_tiling, configure_window_chrome,
     render_window_controls,
@@ -28,8 +29,8 @@ use crate::ui::window_chrome::{
 use crate::ui::window_chrome::wrap_with_window_frame;
 use gpui::{
     App, ClipboardItem, Context, Div, FocusHandle, Focusable, FontWeight, Hsla, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, Render, SharedString, Styled, Window, div,
-    linear_color_stop, linear_gradient, prelude::*, px, svg,
+    KeyDownEvent, MouseButton, ParentElement, Pixels, Point, Render, SharedString, Styled, Window,
+    div, linear_color_stop, linear_gradient, prelude::*, px, svg,
 };
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -231,21 +232,24 @@ pub struct SoundrustApp {
     pub(crate) active_input: ActiveInput,
 
     pub(crate) search_query: String,
-    client_id_input: String,
-    oauth_token_input: String,
-    oauth_client_id_input: String,
-    oauth_client_secret_input: String,
-    oauth_redirect_uri_input: String,
+    pub(crate) client_id_input: String,
+    pub(crate) oauth_token_input: String,
+    pub(crate) oauth_client_id_input: String,
+    pub(crate) oauth_client_secret_input: String,
+    pub(crate) oauth_redirect_uri_input: String,
     pub(crate) comment_input: String,
     pub(crate) modal_title_input: String,
     pub(crate) modal_desc_input: String,
     pub(crate) modal_is_public: bool,
     pub(crate) modal: Option<ModalState>,
     pub(crate) input_select_all: bool,
-    show_token: bool,
-    oauth_in_progress: bool,
+    pub(crate) show_token: bool,
+    pub(crate) oauth_in_progress: bool,
     oauth_cancel_tx: Option<oneshot::Sender<()>>,
-    importing_browser: bool,
+    pub(crate) importing_browser: bool,
+    pub(crate) settings_section: Option<SettingsSection>,
+    pub(crate) auth_method_tab: AuthMethodTab,
+    pub(crate) settings_pointer_pos: Option<Point<Pixels>>,
 
     pub(crate) auth: AuthStatus,
     loading_discover: bool,
@@ -261,7 +265,7 @@ pub struct SoundrustApp {
     loading_playlists: bool,
     loading_more_playlists: bool,
     loading_playlist_detail: bool,
-    discovering_cid: bool,
+    pub(crate) discovering_cid: bool,
 
     chart_genre_idx: usize,
     chart_kind: ChartKind,
@@ -435,6 +439,9 @@ impl SoundrustApp {
             oauth_in_progress: false,
             oauth_cancel_tx: None,
             importing_browser: false,
+            settings_section: None,
+            auth_method_tab: AuthMethodTab::Browser,
+            settings_pointer_pos: None,
             auth: AuthStatus {
                 client_id_ready: false,
                 authenticated: false,
@@ -600,6 +607,14 @@ impl SoundrustApp {
                     self.refresh_likes();
                 }
             }
+            NavRoute::Settings => {
+                self.settings_section = None;
+                self.settings_pointer_pos = None;
+            }
+            NavRoute::SettingsSection(section) => {
+                self.settings_section = Some(*section);
+                self.settings_pointer_pos = None;
+            }
             _ => {}
         }
         if push_history {
@@ -611,7 +626,7 @@ impl SoundrustApp {
         }
     }
 
-    fn navigate_to(&mut self, tab: NavTab, playlist_id: Option<u64>, push_history: bool) {
+    pub(crate) fn navigate_to(&mut self, tab: NavTab, playlist_id: Option<u64>, push_history: bool) {
         let route = match (tab, playlist_id) {
             (NavTab::Playlists, Some(id)) => NavRoute::PlaylistDetail(id),
             (NavTab::Discover, _) => NavRoute::Discover,
@@ -638,6 +653,10 @@ impl SoundrustApp {
             }
         };
         self.navigate_route(route, push_history);
+    }
+
+    pub(crate) fn open_settings_section(&mut self, section: SettingsSection) {
+        self.navigate_route(NavRoute::SettingsSection(section), true);
     }
 
     pub(crate) fn open_artist(&mut self, user_id: u64) {
@@ -3154,7 +3173,7 @@ impl SoundrustApp {
         });
     }
 
-    fn save_credentials(&mut self) {
+    pub(crate) fn save_credentials(&mut self) {
         let cid = Some(self.client_id_input.trim().to_string()).filter(|s| !s.is_empty());
         let raw_tok = self.oauth_token_input.trim();
         let tok = if raw_tok.is_empty() {
@@ -3192,7 +3211,7 @@ impl SoundrustApp {
         self.show_toast("Credentials saved and refreshing session", false);
     }
 
-    fn import_browser_session(&mut self) {
+    pub(crate) fn import_browser_session(&mut self) {
         if self.importing_browser {
             return;
         }
@@ -3208,7 +3227,7 @@ impl SoundrustApp {
         });
     }
 
-    fn paste_and_connect(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn paste_and_connect(&mut self, cx: &mut Context<Self>) {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             self.show_toast("Clipboard is empty", true);
             return;
@@ -3224,7 +3243,7 @@ impl SoundrustApp {
         self.save_credentials();
     }
 
-    fn start_oauth_login(&mut self) {
+    pub(crate) fn start_oauth_login(&mut self) {
         if self.oauth_in_progress {
             return;
         }
@@ -3264,7 +3283,7 @@ impl SoundrustApp {
         });
     }
 
-    fn cancel_oauth_login(&mut self) {
+    pub(crate) fn cancel_oauth_login(&mut self) {
         if let Some(tx) = self.oauth_cancel_tx.take() {
             let _ = tx.send(());
         }
@@ -3272,7 +3291,7 @@ impl SoundrustApp {
         self.show_toast("Sign-in cancelled", false);
     }
 
-    fn sign_out(&mut self) {
+    pub(crate) fn sign_out(&mut self) {
         self.oauth_token_input.clear();
         self.config.oauth_token = None;
         self.config.auth_mode = AuthMode::None;
@@ -3307,7 +3326,7 @@ impl SoundrustApp {
         self.show_toast("Signed out", false);
     }
 
-    fn discover_client_id(&mut self) {
+    pub(crate) fn discover_client_id(&mut self) {
         self.discovering_cid = true;
         let client = self.client.clone();
         let tx = self.msg_tx.clone();
@@ -3324,19 +3343,6 @@ impl SoundrustApp {
         self.config.volume = vol;
         self.audio.set_volume(vol);
         let _ = save_config(&self.config);
-    }
-
-    fn toggle_dynamic_rim(&mut self) {
-        self.config.dynamic_rim = !self.config.dynamic_rim;
-        let _ = save_config(&self.config);
-        self.show_toast(
-            if self.config.dynamic_rim {
-                "Dynamic artwork rim enabled"
-            } else {
-                "Locked to SoundCloud orange rim"
-            },
-            false,
-        );
     }
 
     fn handle_key_down(
@@ -3972,7 +3978,7 @@ impl SoundrustApp {
                         if let Some(uid) = my_id {
                             this.open_artist(uid);
                         } else {
-                            this.navigate_to(NavTab::Settings, None, true);
+                            this.open_settings_section(SettingsSection::Auth);
                         }
                         cx.notify();
                     }))
@@ -4171,12 +4177,18 @@ impl SoundrustApp {
                 .text_color(Theme::text_primary())
                 .child("Queue")
                 .into_any_element(),
-            NavTab::Settings => div()
-                .text_size(px(13.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(Theme::text_primary())
-                .child("Settings")
-                .into_any_element(),
+            NavTab::Settings => {
+                let title = match self.settings_section {
+                    None => "Settings",
+                    Some(SettingsSection::Auth) => "Settings / Auth",
+                };
+                div()
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(Theme::text_primary())
+                    .child(title)
+                    .into_any_element()
+            }
         };
 
         let center_control = if self.active_tab == NavTab::Discover {
@@ -5526,7 +5538,7 @@ impl SoundrustApp {
                             .when(!authed, |el| {
                                 el.child(primary_cta_btn("pl-signin-btn", "Sign in").on_click(
                                     cx.listener(|this, _, _, cx| {
-                                        this.navigate_to(NavTab::Settings, None, true);
+                                        this.open_settings_section(SettingsSection::Auth);
                                         cx.notify();
                                     }),
                                 ))
@@ -5954,7 +5966,7 @@ impl SoundrustApp {
                             .when(!authed, |el| {
                                 el.child(primary_cta_btn("likes-signin-btn", "Sign in").on_click(
                                     cx.listener(|this, _, _, cx| {
-                                        this.navigate_to(NavTab::Settings, None, true);
+                                        this.open_settings_section(SettingsSection::Auth);
                                         cx.notify();
                                     }),
                                 ))
@@ -6866,715 +6878,6 @@ impl SoundrustApp {
                 self.render_track_table("queue-view", &queue, None, true, cx)
                     .into_any_element()
             })
-    }
-
-    fn render_settings(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let rim = self.effective_rim_accent();
-        let cid_focused = self.active_input == ActiveInput::ClientId;
-        let tok_focused = self.active_input == ActiveInput::OAuthToken;
-        let ocid_focused = self.active_input == ActiveInput::OAuthClientId;
-        let osec_focused = self.active_input == ActiveInput::OAuthClientSecret;
-        let ored_focused = self.active_input == ActiveInput::OAuthRedirectUri;
-
-        let cid_display = if self.client_id_input.is_empty() {
-            "Auto-discovered from SoundCloud web assets".to_string()
-        } else if cid_focused {
-            format!("{}|", self.client_id_input)
-        } else {
-            self.client_id_input.clone()
-        };
-
-        let tok_display = if self.oauth_token_input.is_empty() {
-            "Optional: paste OAuth token for likes and playlists".to_string()
-        } else {
-            let value = if self.show_token {
-                self.oauth_token_input.clone()
-            } else {
-                "•".repeat(self.oauth_token_input.chars().count().min(36))
-            };
-            if tok_focused {
-                format!("{value}|")
-            } else {
-                value
-            }
-        };
-
-        let ocid_display = if self.oauth_client_id_input.is_empty() {
-            "From soundcloud.com/you/apps".to_string()
-        } else if ocid_focused {
-            format!("{}|", self.oauth_client_id_input)
-        } else {
-            self.oauth_client_id_input.clone()
-        };
-
-        let osec_display = if self.oauth_client_secret_input.is_empty() {
-            "App client_secret (if required by your app)".to_string()
-        } else {
-            let value = if self.show_token {
-                self.oauth_client_secret_input.clone()
-            } else {
-                "•".repeat(self.oauth_client_secret_input.chars().count().min(36))
-            };
-            if osec_focused {
-                format!("{value}|")
-            } else {
-                value
-            }
-        };
-
-        let ored_display = if self.oauth_redirect_uri_input.is_empty() {
-            "http://127.0.0.1:42069/callback".to_string()
-        } else if ored_focused {
-            format!("{}|", self.oauth_redirect_uri_input)
-        } else {
-            self.oauth_redirect_uri_input.clone()
-        };
-
-        let auth_badge = if self.auth.authenticated {
-            format!(
-                "{} · {}",
-                self.auth.username.as_deref().unwrap_or("Account"),
-                self.auth.mode_label
-            )
-        } else {
-            self.auth.mode_label.clone()
-        };
-        let authed = self.auth.authenticated;
-        let oauth_busy = self.oauth_in_progress;
-        let importing = self.importing_browser;
-
-        let cfg_path = config_path()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "Not available".to_string());
-        let mpv_label = if self.player.mpv_available {
-            "Ready"
-        } else {
-            "Not found on PATH"
-        };
-        let mpv_color = if self.player.mpv_available {
-            Theme::success()
-        } else {
-            Theme::danger()
-        };
-        let dynamic_rim = self.config.dynamic_rim;
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(24.0))
-            .child(
-                div()
-                    .flex()
-                    .items_end()
-                    .justify_between()
-                    .gap(px(16.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .text_size(px(30.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(Theme::text_primary())
-                                    .child("Settings"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .text_color(Theme::text_secondary())
-                                    .child("Sign in on soundcloud.com and import your session — no Artist Pro subscription required."),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .h(px(32.0))
-                                    .px(px(12.0))
-                                    .rounded_full()
-                                    .bg(Theme::bg_well())
-                                    .border_1()
-                                    .border_color(if authed {
-                                        Theme::success()
-                                    } else {
-                                        Theme::hairline_strong()
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if authed {
-                                        Theme::success()
-                                    } else {
-                                        Theme::text_secondary()
-                                    })
-                                    .child(auth_badge),
-                            )
-                            .when(authed, |el| {
-                                el.child(obsidian_btn("sign-out-btn", "Sign out").on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.sign_out();
-                                        cx.notify();
-                                    }),
-                                ))
-                            }),
-                    ),
-            )
-            .child(
-                obsidian_slab()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .child(specular_meniscus(rim, 18.0))
-                    .child(
-                        div()
-                            .p(px(22.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(16.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(18.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(Theme::text_primary())
-                                            .child("SoundCloud Account (Free · SoundCloud / Google / Apple)"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.5))
-                                            .text_color(Theme::text_muted())
-                                            .child("Step 1: Sign in in your browser. Step 2: Click 'Import from browser' to sync likes, playlists, following, reposts, and stream."),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(10.0))
-                                    .child(
-                                        obsidian_btn("open-sc-signin", "1. Open sign-in ↗")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                match oauth::open_in_browser(SOUNDCLOUD_SIGNIN_URL) {
-                                                    Ok(()) => this.show_toast(
-                                                        "Finish signing in on soundcloud.com, then click '2. Import from browser'",
-                                                        false,
-                                                    ),
-                                                    Err(err) => {
-                                                        this.show_toast(err.to_string(), true)
-                                                    }
-                                                }
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        primary_cta_btn(
-                                            "import-browser-btn",
-                                            if importing {
-                                                "Scanning browsers..."
-                                            } else {
-                                                "2. Import from browser"
-                                            },
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.import_browser_session();
-                                            cx.notify();
-                                        })),
-                                    )
-                                    .child(
-                                        obsidian_btn("paste-connect-btn", "Paste & connect")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.paste_and_connect(cx);
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                            .child(hairline_h())
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap(px(14.0))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(6.0))
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(Theme::text_secondary())
-                                                    .child("API v2 client ID"),
-                                            )
-                                            .child(
-                                                obsidian_well()
-                                                    .id("input-client-id")
-                                                    .h(px(40.0))
-                                                    .px(px(14.0))
-                                                    .rounded(px(10.0))
-                                                    .border_color(if cid_focused {
-                                                        Theme::sc_orange()
-                                                    } else {
-                                                        Theme::hairline()
-                                                    })
-                                                    .flex()
-                                                    .items_center()
-                                                    .cursor_text()
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.active_input = ActiveInput::ClientId;
-                                                        this.input_select_all = false;
-                                                        this.focus_handle.focus(window, cx);
-                                                        cx.notify();
-                                                    }))
-                                                    .text_size(px(12.5))
-                                                    .text_color(if self.client_id_input.is_empty() {
-                                                        Theme::text_muted()
-                                                    } else {
-                                                        Theme::text_primary()
-                                                    })
-                                                    .truncate()
-                                                    .child(cid_display),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(6.0))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(12.5))
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(Theme::text_secondary())
-                                                            .child("OAuth token (Ctrl+V to paste)"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .id("toggle-token-vis")
-                                                            .text_size(px(12.0))
-                                                            .text_color(Theme::sc_orange())
-                                                            .cursor_pointer()
-                                                            .on_click(cx.listener(
-                                                                |this, _, _, cx| {
-                                                                    this.show_token =
-                                                                        !this.show_token;
-                                                                    cx.notify();
-                                                                },
-                                                            ))
-                                                            .child(if self.show_token {
-                                                                "Hide"
-                                                            } else {
-                                                                "Show"
-                                                            }),
-                                                    ),
-                                            )
-                                            .child(
-                                                obsidian_well()
-                                                    .id("input-oauth-token")
-                                                    .h(px(40.0))
-                                                    .px(px(14.0))
-                                                    .rounded(px(10.0))
-                                                    .border_color(if tok_focused {
-                                                        Theme::sc_orange()
-                                                    } else {
-                                                        Theme::hairline()
-                                                    })
-                                                    .flex()
-                                                    .items_center()
-                                                    .cursor_text()
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.active_input = ActiveInput::OAuthToken;
-                                                        this.input_select_all = false;
-                                                        this.focus_handle.focus(window, cx);
-                                                        cx.notify();
-                                                    }))
-                                                    .text_size(px(12.5))
-                                                    .text_color(
-                                                        if self.oauth_token_input.is_empty() {
-                                                            Theme::text_muted()
-                                                        } else {
-                                                            Theme::text_primary()
-                                                        },
-                                                    )
-                                                    .truncate()
-                                                    .child(tok_display),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(12.0))
-                                    .child(
-                                        div()
-                                            .id("discover-cid-link")
-                                            .text_size(px(12.5))
-                                            .text_color(Theme::text_secondary())
-                                            .cursor_pointer()
-                                            .hover(|s| s.text_color(Theme::text_primary()))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.discover_client_id();
-                                                cx.notify();
-                                            }))
-                                            .child(if self.discovering_cid {
-                                                "Discovering..."
-                                            } else {
-                                                "Auto-discover client ID"
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(8.0))
-                                            .child(
-                                                obsidian_btn("clear-creds", "Clear").on_click(
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.client_id_input.clear();
-                                                        this.oauth_token_input.clear();
-                                                        this.save_credentials();
-                                                        cx.notify();
-                                                    }),
-                                                ),
-                                            )
-                                            .child(
-                                                primary_cta_btn("save-creds", "Save and connect")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.save_credentials();
-                                                        cx.notify();
-                                                    })),
-                                            ),
-                                    ),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(20.0))
-                    .items_stretch()
-                    .child(
-                        obsidian_slab()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(specular_meniscus(rim, 18.0))
-                            .child(
-                                div()
-                                    .p(px(22.0))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(12.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(12.0))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(2.0))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(18.0))
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(Theme::text_primary())
-                                                            .child("Official OAuth 2.1 (Artist Pro)"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(12.5))
-                                                            .text_color(Theme::text_muted())
-                                                            .child("Register apps at soundcloud.com/you/apps."),
-                                                    ),
-                                            )
-                                            .child(
-                                                obsidian_btn("open-sc-apps", "Apps ↗").on_click(
-                                                    cx.listener(|this, _, _, cx| {
-                                                        if let Err(err) =
-                                                            oauth::open_in_browser(SOUNDCLOUD_APPS_URL)
-                                                        {
-                                                            this.show_toast(err.to_string(), true);
-                                                        }
-                                                        cx.notify();
-                                                    }),
-                                                ),
-                                            ),
-                                    )
-                                    .child(
-                                        obsidian_well()
-                                            .id("input-oauth-client-id")
-                                            .h(px(36.0))
-                                            .px(px(12.0))
-                                            .rounded(px(10.0))
-                                            .border_color(if ocid_focused {
-                                                Theme::sc_orange()
-                                            } else {
-                                                Theme::hairline()
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .cursor_text()
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.active_input = ActiveInput::OAuthClientId;
-                                                this.input_select_all = false;
-                                                this.focus_handle.focus(window, cx);
-                                                cx.notify();
-                                            }))
-                                            .text_size(px(12.5))
-                                            .text_color(if self.oauth_client_id_input.is_empty() {
-                                                Theme::text_muted()
-                                            } else {
-                                                Theme::text_primary()
-                                            })
-                                            .truncate()
-                                            .child(ocid_display),
-                                    )
-                                    .child(
-                                        obsidian_well()
-                                            .id("input-oauth-client-secret")
-                                            .h(px(36.0))
-                                            .px(px(12.0))
-                                            .rounded(px(10.0))
-                                            .border_color(if osec_focused {
-                                                Theme::sc_orange()
-                                            } else {
-                                                Theme::hairline()
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .cursor_text()
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.active_input = ActiveInput::OAuthClientSecret;
-                                                this.input_select_all = false;
-                                                this.focus_handle.focus(window, cx);
-                                                cx.notify();
-                                            }))
-                                            .text_size(px(12.5))
-                                            .text_color(
-                                                if self.oauth_client_secret_input.is_empty() {
-                                                    Theme::text_muted()
-                                                } else {
-                                                    Theme::text_primary()
-                                                },
-                                            )
-                                            .truncate()
-                                            .child(osec_display),
-                                    )
-                                    .child(
-                                        obsidian_well()
-                                            .id("input-oauth-redirect")
-                                            .h(px(36.0))
-                                            .px(px(12.0))
-                                            .rounded(px(10.0))
-                                            .border_color(if ored_focused {
-                                                Theme::sc_orange()
-                                            } else {
-                                                Theme::hairline()
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .cursor_text()
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.active_input = ActiveInput::OAuthRedirectUri;
-                                                this.input_select_all = false;
-                                                this.focus_handle.focus(window, cx);
-                                                cx.notify();
-                                            }))
-                                            .text_size(px(12.5))
-                                            .text_color(
-                                                if self.oauth_redirect_uri_input.is_empty() {
-                                                    Theme::text_muted()
-                                                } else {
-                                                    Theme::text_primary()
-                                                },
-                                            )
-                                            .truncate()
-                                            .child(ored_display),
-                                    )
-                                    .child(
-                                        div()
-                                            .pt(px(2.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_end()
-                                            .gap(px(8.0))
-                                            .when(oauth_busy, |el| {
-                                                el.child(
-                                                    obsidian_btn("cancel-oauth-btn", "Cancel")
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.cancel_oauth_login();
-                                                            cx.notify();
-                                                        })),
-                                                )
-                                            })
-                                            .child(
-                                                obsidian_btn(
-                                                    "oauth-signin-btn",
-                                                    if oauth_busy {
-                                                        "Waiting..."
-                                                    } else {
-                                                        "Sign in with OAuth 2.1"
-                                                    },
-                                                )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.start_oauth_login();
-                                                    cx.notify();
-                                                })),
-                                            ),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        obsidian_slab()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(specular_meniscus(rim, 18.0))
-                            .child(
-                                div()
-                                    .p(px(22.0))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(16.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(18.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(Theme::text_primary())
-                                            .child("Obsidian surface optics"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(16.0))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(2.0))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(14.0))
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(Theme::text_primary())
-                                                            .child("Dynamic artwork specular rim"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(12.5))
-                                                            .text_color(Theme::text_muted())
-                                                            .child("Tint the obsidian meniscus from active cover art."),
-                                                    ),
-                                            )
-                                            .child(
-                                                obsidian_switch("toggle-dynamic-rim", dynamic_rim)
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.toggle_dynamic_rim();
-                                                        cx.notify();
-                                                    })),
-                                            ),
-                                    )
-                                    .child(hairline_h())
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(8.0))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .text_size(px(13.0))
-                                                    .child(
-                                                        div()
-                                                            .text_color(Theme::text_muted())
-                                                            .child("mpv IPC engine"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(mpv_color)
-                                                            .child(mpv_label),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .gap(px(12.0))
-                                                    .text_size(px(12.5))
-                                                    .child(
-                                                        div()
-                                                            .text_color(Theme::text_muted())
-                                                            .flex_shrink_0()
-                                                            .child("Config file"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_color(Theme::text_secondary())
-                                                            .truncate()
-                                                            .child(cfg_path),
-                                                    ),
-                                            ),
-                                    ),
-                            ),
-                    ),
-            )
-            .child(
-                obsidian_slab()
-                    .p(px(22.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .text_size(px(18.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(Theme::text_primary())
-                            .child("Keyboard shortcuts"),
-                    )
-                    .child(Self::render_kv_row("Play or pause", "Space"))
-                    .child(hairline_h())
-                    .child(Self::render_kv_row("Seek backward or forward 5s", "Left / Right"))
-                    .child(hairline_h())
-                    .child(Self::render_kv_row("Adjust volume 5%", "Up / Down"))
-                    .child(hairline_h())
-                    .child(Self::render_kv_row("Focus live search", "Ctrl+K or /"))
-                    .child(hairline_h())
-                    .child(Self::render_kv_row("Toggle inspector", "Q"))
-                    .child(hairline_h())
-                    .child(Self::render_kv_row("Like active track", "L")),
-            )
     }
 
     pub(crate) fn render_kv_row(label: &'static str, value: impl Into<SharedString>) -> Div {
