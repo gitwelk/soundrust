@@ -21,7 +21,7 @@ Lightweight cross-platform SoundCloud desktop client built with **Rust** and **G
   - Native OS media controls (MPRIS on Linux, SMTC on Windows).
   - System tray icon with playback controls and close-to-tray option.
   - Custom client-side window decorations and desktop entry on Linux.
-- **Keyboard Shortcuts**: `Space` (play/pause), `Left`/`Right` (seek ±5s), `Up`/`Down` (volume ±5%), `Ctrl+K` or `/` (focus search), `Q` (toggle queue/inspector), `L` (like/unlike current track), `F` (toggle fullscreen Now Playing), `Ctrl+A`/`Ctrl+C`/`Ctrl+V` (in active input), `Esc` (close modal/overlay or blur input).
+- **Keyboard Shortcuts**: `Space` (play/pause), `Left`/`Right` (seek ±5s), `Up`/`Down` (volume ±5%), `Ctrl+K` or `/` (focus search), `Q` (toggle queue/inspector), `L` (like/unlike current track), `F` (toggle fullscreen Now Playing), `F11` (toggle window fullscreen), `Ctrl+A`/`Ctrl+C`/`Ctrl+V` (in active input), `Esc` (close modal/overlay or blur input).
 
 ## Requirements
 

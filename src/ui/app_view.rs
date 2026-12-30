@@ -4256,6 +4256,16 @@ impl SoundrustApp {
         let key = event.keystroke.key.as_str();
         let mods = &event.keystroke.modifiers;
 
+        if key.eq_ignore_ascii_case("f11")
+            && !mods.control
+            && !mods.alt
+            && !mods.platform
+            && !mods.shift
+        {
+            window.toggle_fullscreen();
+            return;
+        }
+
         if key == "escape" && self.modal.is_some() {
             self.close_modal();
             cx.notify();
