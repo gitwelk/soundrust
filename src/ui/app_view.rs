@@ -2,6 +2,7 @@ use crate::artwork::{ArtworkCache, CachedArtwork, fetch_and_decode, placeholder_
 use crate::audio::{AudioEngine, AudioEvent};
 use crate::browser_session::{self, ImportedSession};
 use crate::config::{load_config, save_config};
+use crate::media_controls::MediaControlsService;
 use crate::models::{
     AppConfig, ArtistTab, AuthMode, AuthStatus, CHART_GENRES, ChartKind, Comment, CommentSort,
     LibrarySnapshot, LikesTab, NavRoute, NavTab, PagedResult, PlaybackStatus, PlayerSnapshot,
@@ -28,11 +29,12 @@ use crate::ui::window_chrome::{
 #[cfg(target_os = "linux")]
 use crate::ui::window_chrome::wrap_with_window_frame;
 use gpui::{
-    Animation, AnimationExt, App, ClipboardItem, Context, Div, FocusHandle, Focusable, FontWeight,
-    Hsla, Interpolate, IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels, Point,
-    Render, SharedString, SpringAnimation, SpringConfig, Styled, Window, div, ease_out_quint,
-    linear_color_stop, linear_gradient, prelude::*, px, svg,
+    Animation, AnimationExt, AnyWindowHandle, App, ClipboardItem, Context, Div, FocusHandle,
+    Focusable, FontWeight, Hsla, Interpolate, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement, Pixels, Point, Render, SharedString, SpringAnimation, SpringConfig, Styled,
+    Window, div, ease_out_quint, linear_color_stop, linear_gradient, prelude::*, px, svg,
 };
+use souvlaki::{MediaControlEvent, SeekDirection};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -208,6 +210,7 @@ enum AppMessage {
         result: Result<String, String>,
     },
     Audio(AudioEvent),
+    MediaControl(MediaControlEvent),
 }
 
 struct Toast {
@@ -219,6 +222,8 @@ pub struct SoundrustApp {
     rt: Arc<Runtime>,
     client: SoundCloudClient,
     audio: AudioEngine,
+    media_controls: Option<MediaControlsService>,
+    window_handle: AnyWindowHandle,
     config: AppConfig,
     msg_tx: flume::Sender<AppMessage>,
 
@@ -404,12 +409,19 @@ impl SoundrustApp {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         configure_window_chrome(window);
+        let window_handle = window.window_handle();
+        let media_tx = msg_tx.clone();
+        let media_controls = MediaControlsService::new(window, move |evt| {
+            let _ = media_tx.send(AppMessage::MediaControl(evt));
+        });
         let local_history = config.local_history.clone();
 
         let mut view = Self {
             rt,
             client,
             audio,
+            media_controls,
+            window_handle,
             client_id_input: config.client_id.clone().unwrap_or_default(),
             oauth_token_input: config.oauth_token.clone().unwrap_or_default(),
             oauth_client_id_input: config.oauth_client_id.clone().unwrap_or_default(),
@@ -546,6 +558,7 @@ impl SoundrustApp {
         };
 
         view.bootstrap_sync();
+        view.sync_media_controls(true);
         view
     }
 
@@ -2252,12 +2265,108 @@ impl SoundrustApp {
                     }
                     self.player = snap;
                     self.sync_playback_ticker(cx);
+                    self.sync_media_controls(false);
                 }
                 AudioEvent::TrackEnded => {
                     self.handle_track_ended();
                 }
             },
+            AppMessage::MediaControl(event) => {
+                self.handle_media_control(event, cx);
+            }
         }
+    }
+
+    fn sync_media_controls(&mut self, force: bool) {
+        let pos = self.smooth_position_sec();
+        if let Some(controls) = self.media_controls.as_mut() {
+            controls.sync_metadata(self.current_track.as_ref(), self.player.duration_sec);
+            controls.sync_playback(
+                self.player.status,
+                pos,
+                self.player.volume,
+                self.player.muted,
+                force,
+            );
+        }
+    }
+
+    fn handle_media_control(&mut self, event: MediaControlEvent, cx: &mut Context<Self>) {
+        match event {
+            MediaControlEvent::Play => {
+                if self.current_track.is_none() {
+                    if !self.queue.is_empty() {
+                        self.play_queue_index(0);
+                    } else if !self.discover_tracks.is_empty() {
+                        self.play_track_from_list(self.discover_tracks.clone(), 0);
+                    }
+                } else if self.player.status == PlaybackStatus::Stopped {
+                    if let Some(idx) = self.current_index {
+                        self.play_queue_index(idx);
+                    }
+                } else {
+                    self.audio.set_paused(false);
+                }
+            }
+            MediaControlEvent::Pause => {
+                if self.current_track.is_some() {
+                    self.audio.set_paused(true);
+                }
+            }
+            MediaControlEvent::Toggle => self.toggle_play_pause(),
+            MediaControlEvent::Next => self.play_next(),
+            MediaControlEvent::Previous => self.play_prev(),
+            MediaControlEvent::Stop => {
+                self.audio.stop();
+                self.player.status = PlaybackStatus::Stopped;
+                self.player_pos_anchor = None;
+                self.playback_tick_task = None;
+                self.player.position_sec = 0.0;
+                self.sync_media_controls(true);
+            }
+            MediaControlEvent::Seek(direction) => {
+                self.seek_by_delta(direction, 10.0);
+            }
+            MediaControlEvent::SeekBy(direction, delta) => {
+                self.seek_by_delta(direction, delta.as_secs_f64());
+            }
+            MediaControlEvent::SetPosition(pos) => {
+                if self.current_track.is_some() {
+                    let target = pos.0.as_secs_f64().clamp(0.0, self.player.duration_sec.max(0.0));
+                    self.set_player_position_anchor(target);
+                    self.audio.seek_to(target);
+                    self.sync_media_controls(true);
+                }
+            }
+            MediaControlEvent::SetVolume(vol) => {
+                self.set_volume(vol as f32);
+            }
+            MediaControlEvent::Raise => {
+                cx.activate(true);
+                let _ = self
+                    .window_handle
+                    .update(cx, |_, window, _| window.activate_window());
+            }
+            MediaControlEvent::Quit => {
+                cx.quit();
+            }
+            _ => {}
+        }
+    }
+
+    fn seek_by_delta(&mut self, direction: SeekDirection, seconds: f64) {
+        if self.current_track.is_none() {
+            return;
+        }
+        let current = self.smooth_position_sec();
+        let dur = self.player.duration_sec.max(0.0);
+        let target = match direction {
+            SeekDirection::Forward => (current + seconds).min(dur),
+            SeekDirection::Backward => (current - seconds).max(0.0),
+        };
+        self.set_player_position_anchor(target);
+        self.audio.seek_to(target);
+        self.sync_media_controls(true);
     }
 
     pub(crate) fn show_toast(&mut self, text: impl Into<String>, is_error: bool) {
@@ -2451,6 +2560,7 @@ impl SoundrustApp {
             let target = clamped as f64 * self.player.duration_sec.max(duration);
             self.set_player_position_anchor(target);
             self.audio.seek_to(target);
+            self.sync_media_controls(true);
         } else {
             self.play_track_from_list(list, index);
             if duration > 0.0 {
@@ -2506,6 +2616,7 @@ impl SoundrustApp {
         self.playback_tick_task = None;
         self.player.duration_sec = (track.duration_ms / 1000) as f64;
         self.player.error = None;
+        self.sync_media_controls(true);
 
         let client = self.client.clone();
         let tx = self.msg_tx.clone();
@@ -2600,6 +2711,7 @@ impl SoundrustApp {
         if self.player.position_sec > 4.0 {
             self.set_player_position_anchor(0.0);
             self.audio.seek_to(0.0);
+            self.sync_media_controls(true);
             return;
         }
         let prev = self
@@ -3389,6 +3501,7 @@ impl SoundrustApp {
         self.config.volume = vol;
         self.audio.set_volume(vol);
         let _ = save_config(&self.config);
+        self.sync_media_controls(true);
     }
 
     fn handle_key_down(
@@ -3530,6 +3643,7 @@ impl SoundrustApp {
                     let target = (self.smooth_position_sec() + 5.0).min(self.player.duration_sec);
                     self.set_player_position_anchor(target);
                     self.audio.seek_to(target);
+                    self.sync_media_controls(true);
                     cx.notify();
                 }
             }
@@ -3538,6 +3652,7 @@ impl SoundrustApp {
                     let target = (self.smooth_position_sec() - 5.0).max(0.0);
                     self.set_player_position_anchor(target);
                     self.audio.seek_to(target);
+                    self.sync_media_controls(true);
                     cx.notify();
                 }
             }

@@ -11,6 +11,8 @@ use uuid::Uuid;
 pub enum AudioCommand {
     LoadUrl { url: String, title: String, duration_sec: f64 },
     TogglePause,
+    SetPaused(bool),
+    Stop,
     SeekTo(f64),
     SetVolume(f32),
     SetMuted(bool),
@@ -63,6 +65,14 @@ impl AudioEngine {
         let _ = self.cmd_tx.send(AudioCommand::TogglePause);
     }
 
+    pub fn set_paused(&self, paused: bool) {
+        let _ = self.cmd_tx.send(AudioCommand::SetPaused(paused));
+    }
+
+    pub fn stop(&self) {
+        let _ = self.cmd_tx.send(AudioCommand::Stop);
+    }
+
     pub fn seek_to(&self, seconds: f64) {
         let _ = self.cmd_tx.send(AudioCommand::SeekTo(seconds));
     }
@@ -109,6 +119,7 @@ impl MpvSession {
             .arg("--idle=yes")
             .arg("--no-terminal")
             .arg("--audio-display=no")
+            .arg("--load-scripts=no")
             .arg("--cache=yes")
             .arg("--demuxer-max-bytes=16MiB")
             .arg(format!("--input-ipc-server={ipc_target}"))
@@ -401,6 +412,30 @@ async fn handle_command(
                 };
                 let _ = event_tx.send(AudioEvent::Snapshot(snap.clone()));
             }
+        }
+        AudioCommand::SetPaused(paused) => {
+            if let Some(sess) = session.as_mut()
+                && snap.status != PlaybackStatus::Stopped
+            {
+                let _ = sess.send_command(json!(["set_property", "pause", paused])).await;
+                if !*pending_load {
+                    snap.status = if paused {
+                        PlaybackStatus::Paused
+                    } else {
+                        PlaybackStatus::Playing
+                    };
+                }
+                let _ = event_tx.send(AudioEvent::Snapshot(snap.clone()));
+            }
+        }
+        AudioCommand::Stop => {
+            *pending_load = false;
+            if let Some(sess) = session.as_mut() {
+                let _ = sess.send_command(json!(["stop"])).await;
+            }
+            snap.status = PlaybackStatus::Stopped;
+            snap.position_sec = 0.0;
+            let _ = event_tx.send(AudioEvent::Snapshot(snap.clone()));
         }
         AudioCommand::SeekTo(seconds) => {
             let target = seconds.max(0.0);
