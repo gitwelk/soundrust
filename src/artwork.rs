@@ -8,6 +8,7 @@ use tokio::sync::Semaphore;
 
 const MAX_CACHED_IMAGES: usize = 256;
 const THUMB_SIZE: u32 = 192;
+const HERO_SIZE: u32 = 500;
 const FAILURE_COOLDOWN: Duration = Duration::from_secs(20);
 const MAX_CONCURRENT_FETCHES: usize = 10;
 const ARTWORK_UA: &str =
@@ -34,6 +35,12 @@ fn fetch_semaphore() -> &'static Semaphore {
 pub struct CachedArtwork {
     pub image: Arc<RenderImage>,
     pub accent: Hsla,
+}
+
+#[derive(Clone)]
+pub struct HeroArtwork {
+    pub image: Arc<RenderImage>,
+    pub palette: [Hsla; 3],
 }
 
 pub struct ArtworkCache {
@@ -100,6 +107,16 @@ impl ArtworkCache {
 }
 
 pub async fn fetch_and_decode(url: &str) -> Option<CachedArtwork> {
+    let bytes = fetch_artwork_bytes(url).await?;
+    decode_artwork_bytes(bytes)
+}
+
+pub async fn fetch_hero_artwork(url: &str) -> Option<HeroArtwork> {
+    let bytes = fetch_artwork_bytes(url).await?;
+    decode_hero_bytes(bytes)
+}
+
+async fn fetch_artwork_bytes(url: &str) -> Option<Vec<u8>> {
     let _permit = fetch_semaphore().acquire().await.ok()?;
     let client = shared_http();
     let mut candidates = vec![url.to_string()];
@@ -120,8 +137,8 @@ pub async fn fetch_and_decode(url: &str) -> Option<CachedArtwork> {
         let Ok(bytes) = resp.bytes().await else {
             continue;
         };
-        if let Some(decoded) = decode_artwork_bytes(bytes.to_vec()) {
-            return Some(decoded);
+        if !bytes.is_empty() {
+            return Some(bytes.to_vec());
         }
     }
     None
@@ -138,6 +155,183 @@ fn decode_artwork_bytes(bytes: Vec<u8>) -> Option<CachedArtwork> {
         image: Arc::new(RenderImage::new(vec![frame])),
         accent,
     })
+}
+
+fn decode_hero_bytes(bytes: Vec<u8>) -> Option<HeroArtwork> {
+    let decoded = image::load_from_memory(&bytes).ok()?;
+    let sample_img = decoded
+        .resize_to_fill(64, 64, FilterType::Triangle)
+        .to_rgba8();
+    let palette = extract_palette(&sample_img);
+    let hero_img = if decoded.width() > HERO_SIZE || decoded.height() > HERO_SIZE {
+        decoded.resize_to_fill(HERO_SIZE, HERO_SIZE, FilterType::Lanczos3)
+    } else {
+        decoded
+    };
+    let bgra = rgba_to_bgra(hero_img.to_rgba8());
+    Some(HeroArtwork {
+        image: Arc::new(RenderImage::new(vec![Frame::new(bgra)])),
+        palette,
+    })
+}
+
+pub fn build_ambient_glow(color: Hsla, size_px: u32, peak_alpha: f32, power: f32) -> Arc<RenderImage> {
+    let (r, g, b) = hsla_to_rgb_u8(color);
+    let mut img = ImageBuffer::<Rgba<u8>, Vec<u8>>::new(size_px, size_px);
+    let center = (size_px as f32 - 1.0) * 0.5;
+    let inv_r = 1.0 / center.max(1.0);
+    for (x, y, pixel) in img.enumerate_pixels_mut() {
+        let dx = (x as f32 - center) * inv_r;
+        let dy = (y as f32 - center) * inv_r;
+        let dist = (dx * dx + dy * dy).sqrt().min(1.0);
+        let alpha = ((1.0 - dist).powf(power) * peak_alpha * 255.0).round() as u8;
+        *pixel = Rgba([b, g, r, alpha]);
+    }
+    Arc::new(RenderImage::new(vec![Frame::new(img)]))
+}
+
+pub fn palette_key(palette: [Hsla; 3]) -> [u32; 3] {
+    palette.map(|c| {
+        let (r, g, b) = hsla_to_rgb_u8(c);
+        ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+    })
+}
+
+pub fn derive_palette_from_accent(accent: Hsla) -> [Hsla; 3] {
+    let mut c0 = accent;
+    c0.s = c0.s.clamp(0.42, 0.85);
+    c0.l = c0.l.clamp(0.32, 0.52);
+
+    let mut c1 = accent;
+    c1.h = (c1.h + 0.11).rem_euclid(1.0);
+    c1.s = (c1.s * 0.85).clamp(0.30, 0.78);
+    c1.l = (c1.l * 0.78).clamp(0.24, 0.44);
+
+    let mut c2 = accent;
+    c2.h = (c2.h - 0.14).rem_euclid(1.0);
+    c2.s = (c2.s * 0.72).clamp(0.22, 0.72);
+    c2.l = (c2.l * 0.68).clamp(0.20, 0.40);
+
+    [c0, c1, c2]
+}
+
+fn hsla_to_rgb_u8(c: Hsla) -> (u8, u8, u8) {
+    let h = c.h.rem_euclid(1.0) * 6.0;
+    let s = c.s.clamp(0.0, 1.0);
+    let l = c.l.clamp(0.0, 1.0);
+    let chroma = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = chroma * (1.0 - (h.rem_euclid(2.0) - 1.0).abs());
+    let (r1, g1, b1) = match h.floor() as i32 {
+        0 => (chroma, x, 0.0),
+        1 => (x, chroma, 0.0),
+        2 => (0.0, chroma, x),
+        3 => (0.0, x, chroma),
+        4 => (x, 0.0, chroma),
+        _ => (chroma, 0.0, x),
+    };
+    let m = l - chroma * 0.5;
+    (
+        ((r1 + m).clamp(0.0, 1.0) * 255.0).round() as u8,
+        ((g1 + m).clamp(0.0, 1.0) * 255.0).round() as u8,
+        ((b1 + m).clamp(0.0, 1.0) * 255.0).round() as u8,
+    )
+}
+
+fn extract_palette(img: &ImageBuffer<Rgba<u8>, Vec<u8>>) -> [Hsla; 3] {
+    const BINS: usize = 12;
+    let mut bin_w = [0.0f64; BINS];
+    let mut bin_r = [0.0f64; BINS];
+    let mut bin_g = [0.0f64; BINS];
+    let mut bin_b = [0.0f64; BINS];
+    let mut total_sat_weight = 0.0f64;
+
+    for (idx, pixel) in img.pixels().enumerate() {
+        if idx % 3 != 0 {
+            continue;
+        }
+        let r = pixel.0[0] as f64;
+        let g = pixel.0[1] as f64;
+        let b = pixel.0[2] as f64;
+        let max_c = r.max(g).max(b);
+        let min_c = r.min(g).min(b);
+        let delta = max_c - min_c;
+        let sat = if max_c > 1.0 { delta / max_c } else { 0.0 };
+        let luma = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+        if !(0.06..=0.94).contains(&luma) {
+            continue;
+        }
+
+        let hue = if delta <= 1.0 {
+            0.0
+        } else if (max_c - r).abs() < 0.01 {
+            ((g - b) / delta).rem_euclid(6.0) / 6.0
+        } else if (max_c - g).abs() < 0.01 {
+            (((b - r) / delta) + 2.0) / 6.0
+        } else {
+            (((r - g) / delta) + 4.0) / 6.0
+        };
+        let bin = ((hue * BINS as f64) as usize).min(BINS - 1);
+        let luma_score = 1.0 - ((luma - 0.48).abs() * 1.4).min(0.85);
+        let w = (0.04 + sat.powf(1.3) * 2.2) * luma_score;
+        bin_w[bin] += w;
+        bin_r[bin] += r * w;
+        bin_g[bin] += g * w;
+        bin_b[bin] += b * w;
+        if sat > 0.14 {
+            total_sat_weight += w;
+        }
+    }
+
+    if total_sat_weight < 1.5 {
+        return [
+            rgba(0x464e62ff).into(),
+            rgba(0x282d3aff).into(),
+            rgba(0x5d576bff).into(),
+        ];
+    }
+
+    let mut ranked: Vec<usize> = (0..BINS).filter(|&i| bin_w[i] > 0.05).collect();
+    ranked.sort_by(|&a, &b| bin_w[b].partial_cmp(&bin_w[a]).unwrap_or(std::cmp::Ordering::Equal));
+
+    let bin_to_hsla = |bin: usize, l_min: f32, l_max: f32, s_min: f32, s_max: f32| -> Hsla {
+        let w = bin_w[bin].max(0.001);
+        let r = (bin_r[bin] / w).clamp(0.0, 255.0) as u32;
+        let g = (bin_g[bin] / w).clamp(0.0, 255.0) as u32;
+        let b = (bin_b[bin] / w).clamp(0.0, 255.0) as u32;
+        let mut c: Hsla = rgba((r << 24) | (g << 16) | (b << 8) | 0xff).into();
+        c.s = c.s.clamp(s_min, s_max);
+        c.l = c.l.clamp(l_min, l_max);
+        c
+    };
+
+    let primary_bin = ranked[0];
+    let primary = bin_to_hsla(primary_bin, 0.34, 0.54, 0.44, 0.88);
+    let fallback = derive_palette_from_accent(primary);
+
+    let bin_distance = |a: usize, b: usize| -> usize {
+        let d = a.abs_diff(b);
+        d.min(BINS - d)
+    };
+
+    let secondary_bin = ranked
+        .iter()
+        .copied()
+        .skip(1)
+        .find(|&b| bin_distance(b, primary_bin) >= 2 && bin_w[b] >= bin_w[primary_bin] * 0.14);
+    let secondary = secondary_bin
+        .map(|b| bin_to_hsla(b, 0.28, 0.48, 0.38, 0.82))
+        .unwrap_or(fallback[1]);
+
+    let tertiary_bin = ranked.iter().copied().skip(1).find(|&b| {
+        bin_distance(b, primary_bin) >= 2
+            && secondary_bin.is_none_or(|sb| bin_distance(b, sb) >= 2)
+            && bin_w[b] >= bin_w[primary_bin] * 0.10
+    });
+    let tertiary = tertiary_bin
+        .map(|b| bin_to_hsla(b, 0.24, 0.44, 0.34, 0.78))
+        .unwrap_or(fallback[2]);
+
+    [primary, secondary, tertiary]
 }
 
 pub fn decode_embedded_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {

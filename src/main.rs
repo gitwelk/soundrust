@@ -2,6 +2,7 @@ mod artwork;
 mod audio;
 mod browser_session;
 mod config;
+mod lyrics;
 mod media_controls;
 mod models;
 mod oauth;

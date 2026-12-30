@@ -1,7 +1,11 @@
-use crate::artwork::{ArtworkCache, CachedArtwork, fetch_and_decode, placeholder_accent_for};
+use crate::artwork::{
+    ArtworkCache, CachedArtwork, HeroArtwork, derive_palette_from_accent, fetch_and_decode,
+    fetch_hero_artwork, placeholder_accent_for,
+};
 use crate::audio::{AudioEngine, AudioEvent};
 use crate::browser_session::{self, ImportedSession};
 use crate::config::{load_config, save_config};
+use crate::lyrics::{self, LyricsState};
 use crate::media_controls::MediaControlsService;
 use crate::models::{
     AppConfig, ArtistTab, AuthMode, AuthStatus, CHART_GENRES, ChartKind, Comment, CommentSort,
@@ -14,11 +18,11 @@ use crate::oauth::{self, OAuthTokenSet};
 use crate::soundcloud::{SoundCloudClient, fetch_waveform, looks_like_soundcloud_url};
 use crate::theme::Theme;
 use crate::ui::components::{
-    ICON_DISCOVER, ICON_FOLLOWING, ICON_HISTORY, ICON_LIKES, ICON_NEXT, ICON_PLAYLISTS, ICON_PREV,
-    ICON_REPEAT, ICON_REPEAT_ONE, ICON_SEARCH, ICON_SETTINGS, ICON_SHUFFLE, SeekCallback,
-    artist_avatar, brand_mark, cover_art, eq_bars, filter_pill, hairline_h, hairline_v,
-    mirrored_waveform, obsidian_btn, obsidian_icon_btn, obsidian_prism, obsidian_slab,
-    obsidian_svg_btn, obsidian_well, play_orb, primary_cta_btn, skeleton_card_grid,
+    ICON_DISCOVER, ICON_EXPAND, ICON_FOLLOWING, ICON_HISTORY, ICON_LIKES, ICON_NEXT,
+    ICON_PLAYLISTS, ICON_PREV, ICON_REPEAT, ICON_REPEAT_ONE, ICON_SEARCH, ICON_SETTINGS,
+    ICON_SHUFFLE, SeekCallback, artist_avatar, brand_mark, cover_art, eq_bars, filter_pill,
+    hairline_h, hairline_v, mirrored_waveform, obsidian_btn, obsidian_icon_btn, obsidian_prism,
+    obsidian_slab, obsidian_svg_btn, obsidian_well, play_orb, primary_cta_btn, skeleton_card_grid,
     skeleton_stream_rows, specular_meniscus, toggle_action_btn, verified_mark,
 };
 use crate::ui::settings_view::AuthMethodTab;
@@ -31,8 +35,9 @@ use crate::ui::window_chrome::wrap_with_window_frame;
 use gpui::{
     Animation, AnimationExt, AnyWindowHandle, App, ClipboardItem, Context, Div, FocusHandle,
     Focusable, FontWeight, Hsla, Interpolate, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement, Pixels, Point, Render, SharedString, SpringAnimation, SpringConfig, Styled,
-    Window, div, ease_out_quint, linear_color_stop, linear_gradient, prelude::*, px, svg,
+    ParentElement, Pixels, Point, Render, RenderImage, ScrollHandle, SharedString, SpringAnimation,
+    SpringConfig, Styled, Window, div, ease_out_quint, linear_color_stop, linear_gradient,
+    prelude::*, px, svg,
 };
 use souvlaki::{MediaControlEvent, SeekDirection};
 use std::cell::Cell;
@@ -60,6 +65,7 @@ pub(crate) enum ActiveInput {
     Comment,
     PlaylistTitle,
     PlaylistDescription,
+    LyricsSearch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,6 +209,8 @@ enum AppMessage {
     },
     ClientIdDiscovered(Result<String, String>),
     ArtworkLoaded(String, Option<CachedArtwork>),
+    HeroArtworkLoaded(String, Option<HeroArtwork>),
+    LyricsLoaded(u64, LyricsState),
     WaveformLoaded(u64, WaveformData),
     StreamResolved {
         track_id: u64,
@@ -222,7 +230,7 @@ struct Toast {
 pub struct SoundrustApp {
     rt: Arc<Runtime>,
     client: SoundCloudClient,
-    audio: AudioEngine,
+    pub(crate) audio: AudioEngine,
     media_controls: Option<MediaControlsService>,
     window_handle: AnyWindowHandle,
     config: AppConfig,
@@ -346,19 +354,39 @@ pub struct SoundrustApp {
     playlists_next_href: Option<String>,
     selected_playlist: Option<Playlist>,
 
-    queue: Vec<Track>,
-    current_index: Option<usize>,
+    pub(crate) queue: Vec<Track>,
+    pub(crate) current_index: Option<usize>,
     pub(crate) current_track: Option<Track>,
     pub(crate) player: PlayerSnapshot,
     player_pos_anchor: Option<(f64, std::time::Instant)>,
     playback_tick_task: Option<gpui::Task<()>>,
-    shuffle: bool,
-    repeat_mode: RepeatMode,
+    pub(crate) shuffle: bool,
+    pub(crate) repeat_mode: RepeatMode,
 
     artwork_cache: ArtworkCache,
     waveforms: HashMap<u64, WaveformData>,
     waveform_samples_cache: HashMap<(u64, usize), Arc<[f32]>>,
     ambient_accent: Hsla,
+    pub(crate) now_playing_open: bool,
+    pub(crate) now_playing_open_gen: u64,
+    pub(crate) now_playing_opened_at: std::time::Instant,
+    pub(crate) now_playing_last_frame_at: Option<std::time::Instant>,
+    pub(crate) hero_artwork_url: Option<String>,
+    pub(crate) hero_artwork_image: Option<Arc<RenderImage>>,
+    pub(crate) ambient_palette: [Hsla; 3],
+    pub(crate) ambient_glow_key: Option<[u32; 3]>,
+    pub(crate) ambient_glow_textures: Option<[Arc<RenderImage>; 3]>,
+    pub(crate) lyrics_cache: HashMap<u64, LyricsState>,
+    pub(crate) lyrics_search_input: String,
+    pub(crate) lyrics_search_open: bool,
+    pub(crate) lyrics_scroll_handle: ScrollHandle,
+    pub(crate) lyrics_last_active_idx: Option<usize>,
+    pub(crate) lyrics_auto_scroll_paused_until: Option<std::time::Instant>,
+    pub(crate) lyrics_current_scroll_y: f32,
+    pub(crate) lyrics_scroll_velocity: f32,
+    pub(crate) lyrics_visual_alphas: Vec<f32>,
+    pub(crate) lyrics_visual_track_id: Option<u64>,
+    pub(crate) lyrics_offset_ms: HashMap<u64, i64>,
     toast: Option<Toast>,
 }
 
@@ -559,6 +587,26 @@ impl SoundrustApp {
             waveforms: HashMap::new(),
             waveform_samples_cache: HashMap::new(),
             ambient_accent: Theme::sc_orange(),
+            now_playing_open: false,
+            now_playing_open_gen: 0,
+            now_playing_opened_at: std::time::Instant::now(),
+            now_playing_last_frame_at: None,
+            hero_artwork_url: None,
+            hero_artwork_image: None,
+            ambient_palette: derive_palette_from_accent(Theme::sc_orange()),
+            ambient_glow_key: None,
+            ambient_glow_textures: None,
+            lyrics_cache: HashMap::new(),
+            lyrics_search_input: String::new(),
+            lyrics_search_open: false,
+            lyrics_scroll_handle: ScrollHandle::new(),
+            lyrics_last_active_idx: None,
+            lyrics_auto_scroll_paused_until: None,
+            lyrics_current_scroll_y: 0.0,
+            lyrics_scroll_velocity: 0.0,
+            lyrics_visual_alphas: Vec::new(),
+            lyrics_visual_track_id: None,
+            lyrics_offset_ms: HashMap::new(),
             toast: None,
         };
 
@@ -2215,6 +2263,32 @@ impl SoundrustApp {
                     && let Some(new_accent) = accent
                 {
                     self.ambient_accent = new_accent;
+                    if self.hero_artwork_url.as_deref() != Some(url.as_str())
+                        || self.hero_artwork_image.is_none()
+                    {
+                        self.ambient_palette = derive_palette_from_accent(new_accent);
+                    }
+                }
+            }
+            AppMessage::HeroArtworkLoaded(url, hero) => {
+                if self.hero_artwork_url.as_deref() != Some(url.as_str()) {
+                    return;
+                }
+                if let Some(h) = hero {
+                    self.ambient_palette = h.palette;
+                    self.hero_artwork_image = Some(h.image);
+                }
+            }
+            AppMessage::LyricsLoaded(track_id, state) => {
+                self.lyrics_cache.insert(track_id, state);
+                if self.current_track.as_ref().map(|t| t.id) == Some(track_id) {
+                    self.lyrics_last_active_idx = None;
+                    self.lyrics_current_scroll_y = 0.0;
+                    self.lyrics_scroll_velocity = 0.0;
+                    self.lyrics_visual_alphas.clear();
+                    self.lyrics_visual_track_id = None;
+                    self.lyrics_scroll_handle
+                        .set_offset(gpui::point(px(0.0), px(0.0)));
                 }
             }
             AppMessage::WaveformLoaded(track_id, wf) => {
@@ -2258,10 +2332,10 @@ impl SoundrustApp {
                         {
                             let extrapolated = anchor_pos + anchor_at.elapsed().as_secs_f64();
                             let drift = snap.position_sec - extrapolated;
-                            if drift.abs() > 0.25 || drift >= 0.0 {
+                            if drift.abs() > 0.08 {
                                 (snap.position_sec, now)
                             } else {
-                                (extrapolated, now)
+                                (extrapolated + drift * 0.5, now)
                             }
                         } else {
                             (snap.position_sec, now)
@@ -2284,7 +2358,7 @@ impl SoundrustApp {
         }
     }
 
-    fn sync_media_controls(&mut self, force: bool) {
+    pub(crate) fn sync_media_controls(&mut self, force: bool) {
         let pos = self.smooth_position_sec();
         if let Some(controls) = self.media_controls.as_mut() {
             controls.sync_metadata(self.current_track.as_ref(), self.player.duration_sec);
@@ -2530,7 +2604,7 @@ impl SoundrustApp {
         }
     }
 
-    fn set_player_position_anchor(&mut self, pos: f64) {
+    pub(crate) fn set_player_position_anchor(&mut self, pos: f64) {
         self.player.position_sec = pos.max(0.0);
         if self.player.status == PlaybackStatus::Playing {
             self.player_pos_anchor = Some((self.player.position_sec, std::time::Instant::now()));
@@ -2550,7 +2624,9 @@ impl SoundrustApp {
                         let keep_going = this
                             .update(cx, |view, cx| {
                                 if view.player.status == PlaybackStatus::Playing {
-                                    cx.notify();
+                                    if !view.now_playing_open {
+                                        cx.notify();
+                                    }
                                     true
                                 } else {
                                     view.playback_tick_task = None;
@@ -2605,6 +2681,154 @@ impl SoundrustApp {
         })
     }
 
+    pub(crate) fn lyrics_offset_for(&self, track_id: u64) -> i64 {
+        self.lyrics_offset_ms.get(&track_id).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn adjust_lyrics_offset(&mut self, track_id: u64, delta_ms: i64) {
+        let next = (self.lyrics_offset_for(track_id) + delta_ms).clamp(-15_000, 15_000);
+        if next == 0 {
+            self.lyrics_offset_ms.remove(&track_id);
+        } else {
+            self.lyrics_offset_ms.insert(track_id, next);
+        }
+    }
+
+    pub(crate) fn reset_lyrics_offset(&mut self, track_id: u64) {
+        self.lyrics_offset_ms.remove(&track_id);
+    }
+
+    pub(crate) fn open_now_playing(&mut self, _cx: &mut Context<Self>) {
+        let Some(track) = self.current_track.clone() else {
+            return;
+        };
+        if !self.now_playing_open {
+            self.now_playing_open = true;
+            self.now_playing_open_gen = self.now_playing_open_gen.wrapping_add(1).max(1);
+            self.now_playing_opened_at = std::time::Instant::now();
+            self.now_playing_last_frame_at = None;
+            self.lyrics_last_active_idx = None;
+            self.lyrics_auto_scroll_paused_until = None;
+            self.lyrics_current_scroll_y = 0.0;
+            self.lyrics_scroll_velocity = 0.0;
+            self.lyrics_visual_alphas.clear();
+            self.lyrics_visual_track_id = None;
+            self.lyrics_scroll_handle
+                .set_offset(gpui::point(px(0.0), px(0.0)));
+        }
+        self.request_hero_artwork(&track);
+        self.fetch_lyrics_for_track(&track, false);
+    }
+
+    pub(crate) fn close_now_playing(&mut self) {
+        self.now_playing_open = false;
+        self.now_playing_last_frame_at = None;
+        self.lyrics_search_open = false;
+        if self.active_input == ActiveInput::LyricsSearch {
+            self.active_input = ActiveInput::None;
+            self.input_select_all = false;
+        }
+    }
+
+    pub(crate) fn toggle_now_playing(&mut self, cx: &mut Context<Self>) {
+        if self.now_playing_open {
+            self.close_now_playing();
+        } else {
+            self.open_now_playing(cx);
+        }
+    }
+
+    pub(crate) fn toggle_lyrics_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.lyrics_search_open = !self.lyrics_search_open;
+        if self.lyrics_search_open {
+            if self.lyrics_search_input.is_empty()
+                && let Some(track) = &self.current_track
+            {
+                self.lyrics_search_input = format!("{} {}", track.user.username, track.title);
+            }
+            self.active_input = ActiveInput::LyricsSearch;
+            self.input_select_all = true;
+            self.focus_handle.focus(window, cx);
+        } else if self.active_input == ActiveInput::LyricsSearch {
+            self.active_input = ActiveInput::None;
+            self.input_select_all = false;
+        }
+    }
+
+    pub(crate) fn submit_lyrics_search(&mut self) {
+        let Some(track) = self.current_track.clone() else {
+            return;
+        };
+        let query = self.lyrics_search_input.trim().to_string();
+        if query.is_empty() {
+            return;
+        }
+        let track_id = track.id;
+        let duration_sec = (track.duration_ms / 1000) as f64;
+        self.lyrics_cache.insert(track_id, LyricsState::Loading);
+        self.lyrics_last_active_idx = None;
+        self.lyrics_current_scroll_y = 0.0;
+        self.lyrics_scroll_velocity = 0.0;
+        self.lyrics_visual_alphas.clear();
+        self.lyrics_visual_track_id = None;
+        self.lyrics_auto_scroll_paused_until = None;
+        self.active_input = ActiveInput::None;
+        self.input_select_all = false;
+
+        let tx = self.msg_tx.clone();
+        self.rt.spawn(async move {
+            let state = match lyrics::search_lyrics_manual(&query, duration_sec).await {
+                Ok(Some(data)) => LyricsState::Loaded(data),
+                Ok(None) => LyricsState::NotFound,
+                Err(err) => LyricsState::Error(err),
+            };
+            let _ = tx.send(AppMessage::LyricsLoaded(track_id, state));
+        });
+    }
+
+    pub(crate) fn request_hero_artwork(&mut self, track: &Track) {
+        let Some(url) = track.display_artwork() else {
+            self.hero_artwork_url = None;
+            self.hero_artwork_image = None;
+            self.ambient_palette = derive_palette_from_accent(placeholder_accent_for(track.id));
+            return;
+        };
+        if self.hero_artwork_url.as_deref() == Some(url.as_str()) {
+            return;
+        }
+        self.hero_artwork_url = Some(url.clone());
+        self.hero_artwork_image = None;
+        let tx = self.msg_tx.clone();
+        self.rt.spawn(async move {
+            let hero = fetch_hero_artwork(&url).await;
+            let _ = tx.send(AppMessage::HeroArtworkLoaded(url, hero));
+        });
+    }
+
+    pub(crate) fn fetch_lyrics_for_track(&mut self, track: &Track, force: bool) {
+        if !force
+            && let Some(existing) = self.lyrics_cache.get(&track.id)
+            && !matches!(existing, LyricsState::Error(_))
+        {
+            return;
+        }
+        let track_id = track.id;
+        let title = track.title.clone();
+        let artist = track.user.username.clone();
+        let duration_sec = (track.duration_ms / 1000) as f64;
+        self.lyrics_cache.insert(track_id, LyricsState::Loading);
+
+        let tx = self.msg_tx.clone();
+        self.rt.spawn(async move {
+            let state = match lyrics::fetch_lyrics(&title, &artist, duration_sec).await {
+                Ok(Some(data)) => LyricsState::Loaded(data),
+                Ok(None) => LyricsState::NotFound,
+                Err(err) => LyricsState::Error(err),
+            };
+            let _ = tx.send(AppMessage::LyricsLoaded(track_id, state));
+        });
+    }
+
     fn play_queue_index(&mut self, index: usize) {
         let Some(track) = self.queue.get(index).cloned() else {
             return;
@@ -2617,9 +2841,24 @@ impl SoundrustApp {
 
         if let Some(art) = self.artwork_for(&track) {
             self.ambient_accent = art.accent;
+            self.ambient_palette = derive_palette_from_accent(art.accent);
         } else {
-            self.ambient_accent = placeholder_accent_for(track.id);
+            let fallback = placeholder_accent_for(track.id);
+            self.ambient_accent = fallback;
+            self.ambient_palette = derive_palette_from_accent(fallback);
         }
+
+        self.lyrics_last_active_idx = None;
+        self.lyrics_auto_scroll_paused_until = None;
+        self.lyrics_current_scroll_y = 0.0;
+        self.lyrics_scroll_velocity = 0.0;
+        self.lyrics_visual_alphas.clear();
+        self.lyrics_visual_track_id = None;
+        self.lyrics_search_input.clear();
+        self.lyrics_scroll_handle
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+        self.request_hero_artwork(&track);
+        self.fetch_lyrics_for_track(&track, false);
 
         if self.inspector_tab == InspectorTab::Comments
             || self.inspector_tab == InspectorTab::Related
@@ -2695,7 +2934,7 @@ impl SoundrustApp {
         }
     }
 
-    fn play_next(&mut self) {
+    pub(crate) fn play_next(&mut self) {
         if self.queue.is_empty() {
             return;
         }
@@ -2721,7 +2960,7 @@ impl SoundrustApp {
         self.play_queue_index(next);
     }
 
-    fn play_prev(&mut self) {
+    pub(crate) fn play_prev(&mut self) {
         if self.queue.is_empty() {
             return;
         }
@@ -3511,7 +3750,7 @@ impl SoundrustApp {
         });
     }
 
-    fn set_volume(&mut self, value: f32) {
+    pub(crate) fn set_volume(&mut self, value: f32) {
         let vol = value.clamp(0.0, 1.0);
         self.player.volume = vol;
         self.player.muted = false;
@@ -3600,6 +3839,7 @@ impl SoundrustApp {
                                 _ => {}
                             }
                         }
+                        ActiveInput::LyricsSearch => self.submit_lyrics_search(),
                         ActiveInput::None => {}
                     }
                 }
@@ -3697,6 +3937,21 @@ impl SoundrustApp {
                     cx.notify();
                 }
             }
+            "f" | "F" => {
+                if self.current_track.is_some() {
+                    self.toggle_now_playing(cx);
+                    cx.notify();
+                }
+            }
+            "escape" => {
+                if self.lyrics_search_open {
+                    self.lyrics_search_open = false;
+                    cx.notify();
+                } else if self.now_playing_open {
+                    self.close_now_playing();
+                    cx.notify();
+                }
+            }
             _ => {}
         }
     }
@@ -3712,6 +3967,7 @@ impl SoundrustApp {
             ActiveInput::Comment => &mut self.comment_input,
             ActiveInput::PlaylistTitle => &mut self.modal_title_input,
             ActiveInput::PlaylistDescription => &mut self.modal_desc_input,
+            ActiveInput::LyricsSearch => &mut self.lyrics_search_input,
             ActiveInput::None => &mut self.search_query,
         }
     }
@@ -7923,7 +8179,43 @@ impl SoundrustApp {
                             .flex()
                             .items_center()
                             .gap(px(12.0))
-                            .child(cover_art(art, wf_seed, 48.0, 10.0))
+                            .child(if track.is_some() {
+                                div()
+                                    .id("dock-cover-btn")
+                                    .group("dock-cover-btn")
+                                    .relative()
+                                    .flex_shrink_0()
+                                    .rounded(px(10.0))
+                                    .overflow_hidden()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_now_playing(cx);
+                                        cx.notify();
+                                    }))
+                                    .child(cover_art(art, wf_seed, 48.0, 10.0))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .inset_0()
+                                            .rounded(px(10.0))
+                                            .bg(gpui::rgba(0x0000007a))
+                                            .opacity(0.0)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .group_hover("dock-cover-btn", |s| s.opacity(1.0))
+                                            .child(
+                                                svg()
+                                                    .data(ICON_EXPAND)
+                                                    .w(px(18.0))
+                                                    .h(px(18.0))
+                                                    .text_color(Theme::text_primary()),
+                                            ),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                cover_art(art, wf_seed, 48.0, 10.0)
+                            })
                             .child(
                                 div()
                                     .flex_1()
@@ -8257,6 +8549,11 @@ impl Render for SoundrustApp {
         } else {
             (None, None)
         };
+        let (np_left_controls, np_right_controls) = if is_csd && self.now_playing_open {
+            render_window_controls(window, cx)
+        } else {
+            (None, None)
+        };
 
         let content = self.render_content(cx).into_any_element();
         if inspector_open {
@@ -8423,6 +8720,10 @@ impl Render for SoundrustApp {
                     .right(px(16.0))
                     .bottom(px(14.0))
                     .child(self.render_player_dock(cx)),
+            )
+            .when_some(
+                self.render_now_playing_overlay(window, is_csd, np_left_controls, np_right_controls, cx),
+                |el, overlay| el.child(overlay),
             )
             .when_some(self.render_modal_overlay(cx), |el, modal| el.child(modal))
             .when_some(self.render_toast(cx), |el, toast| el.child(toast));

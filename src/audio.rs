@@ -154,6 +154,7 @@ impl MpvSession {
         let _ = self.send_command(json!(["observe_property", 1, "time-pos"])).await;
         let _ = self.send_command(json!(["observe_property", 2, "duration"])).await;
         let _ = self.send_command(json!(["observe_property", 3, "pause"])).await;
+        let _ = self.send_command(json!(["observe_property", 4, "paused-for-cache"])).await;
     }
 
     async fn send_command(&mut self, args: Value) -> Result<(), String> {
@@ -207,6 +208,7 @@ fn handle_mpv_event(
     snap: &mut PlayerSnapshot,
     event_tx: &flume::Sender<AudioEvent>,
     pending_load: &mut bool,
+    paused_for_cache: &mut bool,
     last_emit: &mut std::time::Instant,
 ) {
     let Ok(val) = serde_json::from_str::<Value>(line) else {
@@ -226,6 +228,9 @@ fn handle_mpv_event(
             match name {
                 "time-pos" => {
                     if let Some(pos) = data.and_then(Value::as_f64) {
+                        if (pos - snap.position_sec).abs() > 0.35 {
+                            emit_now = true;
+                        }
                         snap.position_sec = pos;
                     }
                 }
@@ -243,6 +248,8 @@ fn handle_mpv_event(
                     {
                         let next = if paused {
                             PlaybackStatus::Paused
+                        } else if *paused_for_cache {
+                            PlaybackStatus::Loading
                         } else if snap.status != PlaybackStatus::Stopped {
                             PlaybackStatus::Playing
                         } else {
@@ -254,16 +261,33 @@ fn handle_mpv_event(
                         }
                     }
                 }
+                "paused-for-cache" => {
+                    if let Some(buffering) = data.and_then(Value::as_bool) {
+                        *paused_for_cache = buffering;
+                        if !*pending_load && snap.status != PlaybackStatus::Stopped && snap.status != PlaybackStatus::Paused {
+                            let next = if buffering {
+                                PlaybackStatus::Loading
+                            } else {
+                                PlaybackStatus::Playing
+                            };
+                            if next != snap.status {
+                                snap.status = next;
+                                emit_now = true;
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
 
-            if emit_now || last_emit.elapsed() >= std::time::Duration::from_millis(200) {
+            if emit_now || last_emit.elapsed() >= std::time::Duration::from_millis(80) {
                 *last_emit = std::time::Instant::now();
                 let _ = event_tx.send(AudioEvent::Snapshot(snap.clone()));
             }
         }
         "file-loaded" => {
             *pending_load = false;
+            *paused_for_cache = false;
             snap.error = None;
             snap.status = PlaybackStatus::Playing;
             *last_emit = std::time::Instant::now();
@@ -274,6 +298,7 @@ fn handle_mpv_event(
             match reason {
                 "eof" => {
                     *pending_load = false;
+                    *paused_for_cache = false;
                     snap.status = PlaybackStatus::Stopped;
                     snap.position_sec = 0.0;
                     *last_emit = std::time::Instant::now();
@@ -282,6 +307,7 @@ fn handle_mpv_event(
                 }
                 "error" => {
                     *pending_load = false;
+                    *paused_for_cache = false;
                     let file_err = val
                         .get("file_error")
                         .and_then(Value::as_str)
@@ -316,6 +342,7 @@ async fn run_audio_actor(
 
     let mut session: Option<MpvSession> = None;
     let mut pending_load = false;
+    let mut paused_for_cache = false;
     let mut last_emit = std::time::Instant::now();
 
     loop {
@@ -323,16 +350,17 @@ async fn run_audio_actor(
             tokio::select! {
                 cmd = cmd_rx.recv() => {
                     let Some(cmd) = cmd else { break };
-                    if handle_command(cmd, &mut session, &mut snap, &event_tx, &mut pending_load).await {
+                    if handle_command(cmd, &mut session, &mut snap, &event_tx, &mut pending_load, &mut paused_for_cache).await {
                         break;
                     }
                     last_emit = std::time::Instant::now();
                 }
                 line = sess.next_line() => {
                     match line {
-                        Some(l) => handle_mpv_event(&l, &mut snap, &event_tx, &mut pending_load, &mut last_emit),
+                        Some(l) => handle_mpv_event(&l, &mut snap, &event_tx, &mut pending_load, &mut paused_for_cache, &mut last_emit),
                         None => {
                             session = None;
+                            paused_for_cache = false;
                             if snap.status == PlaybackStatus::Playing || snap.status == PlaybackStatus::Loading {
                                 snap.status = PlaybackStatus::Stopped;
                                 snap.error = Some("mpv process exited unexpectedly".to_string());
@@ -346,7 +374,7 @@ async fn run_audio_actor(
             let Some(cmd) = cmd_rx.recv().await else {
                 break;
             };
-            if handle_command(cmd, &mut session, &mut snap, &event_tx, &mut pending_load).await {
+            if handle_command(cmd, &mut session, &mut snap, &event_tx, &mut pending_load, &mut paused_for_cache).await {
                 break;
             }
             last_emit = std::time::Instant::now();
@@ -360,6 +388,7 @@ async fn handle_command(
     snap: &mut PlayerSnapshot,
     event_tx: &flume::Sender<AudioEvent>,
     pending_load: &mut bool,
+    paused_for_cache: &mut bool,
 ) -> bool {
     match cmd {
         AudioCommand::LoadUrl { url, title, duration_sec } => {
@@ -368,6 +397,7 @@ async fn handle_command(
             snap.position_sec = 0.0;
             snap.duration_sec = duration_sec;
             *pending_load = true;
+            *paused_for_cache = false;
             let _ = event_tx.send(AudioEvent::Snapshot(snap.clone()));
 
             if session.is_none() {
@@ -430,6 +460,7 @@ async fn handle_command(
         }
         AudioCommand::Stop => {
             *pending_load = false;
+            *paused_for_cache = false;
             if let Some(sess) = session.as_mut() {
                 let _ = sess.send_command(json!(["stop"])).await;
             }
