@@ -45,7 +45,7 @@ impl SoundrustApp {
             (track.duration_ms / 1000) as f64
         };
         let pos = if is_active {
-            self.player.position_sec.clamp(0.0, dur.max(1.0))
+            self.smooth_position_sec().clamp(0.0, dur.max(1.0))
         } else {
             0.0
         };

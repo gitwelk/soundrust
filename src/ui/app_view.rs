@@ -333,6 +333,8 @@ pub struct SoundrustApp {
     current_index: Option<usize>,
     pub(crate) current_track: Option<Track>,
     pub(crate) player: PlayerSnapshot,
+    player_pos_anchor: Option<(f64, std::time::Instant)>,
+    playback_tick_task: Option<gpui::Task<()>>,
     shuffle: bool,
     repeat_mode: RepeatMode,
 
@@ -413,6 +415,8 @@ impl SoundrustApp {
                 volume: config.volume,
                 ..Default::default()
             },
+            player_pos_anchor: None,
+            playback_tick_task: None,
             config,
             msg_tx,
             focus_handle,
@@ -1262,7 +1266,7 @@ impl SoundrustApp {
         });
     }
 
-    fn handle_message(&mut self, msg: AppMessage, _cx: &mut Context<Self>) {
+    fn handle_message(&mut self, msg: AppMessage, cx: &mut Context<Self>) {
         match msg {
             AppMessage::ChartsLoaded {
                 genre_urn,
@@ -2162,6 +2166,8 @@ impl SoundrustApp {
                     Ok(url) => self.audio.load(url, title, duration_sec),
                     Err(err) => {
                         self.player.status = PlaybackStatus::Stopped;
+                        self.player_pos_anchor = None;
+                        self.playback_tick_task = None;
                         self.player.error = Some(err.clone());
                         self.show_toast(err, true);
                     }
@@ -2174,7 +2180,28 @@ impl SoundrustApp {
                     {
                         self.show_toast(err.clone(), true);
                     }
+                    let prev_status = self.player.status;
+                    let now = std::time::Instant::now();
+                    if snap.status == PlaybackStatus::Playing {
+                        let next_anchor = if prev_status == PlaybackStatus::Playing
+                            && let Some((anchor_pos, anchor_at)) = self.player_pos_anchor
+                        {
+                            let extrapolated = anchor_pos + anchor_at.elapsed().as_secs_f64();
+                            let drift = snap.position_sec - extrapolated;
+                            if drift.abs() > 0.25 || drift >= 0.0 {
+                                (snap.position_sec, now)
+                            } else {
+                                (extrapolated, now)
+                            }
+                        } else {
+                            (snap.position_sec, now)
+                        };
+                        self.player_pos_anchor = Some(next_anchor);
+                    } else {
+                        self.player_pos_anchor = None;
+                    }
                     self.player = snap;
+                    self.sync_playback_ticker(cx);
                 }
                 AudioEvent::TrackEnded => {
                     self.handle_track_ended();
@@ -2272,12 +2299,70 @@ impl SoundrustApp {
         self.play_queue_index(index);
     }
 
+    pub(crate) fn smooth_position_sec(&self) -> f64 {
+        let dur = self.player.duration_sec.max(0.0);
+        let raw = if self.player.status == PlaybackStatus::Playing {
+            if let Some((pos, at)) = self.player_pos_anchor {
+                pos + at.elapsed().as_secs_f64()
+            } else {
+                self.player.position_sec
+            }
+        } else {
+            self.player.position_sec
+        };
+        if dur > 0.0 {
+            raw.clamp(0.0, dur)
+        } else {
+            raw.max(0.0)
+        }
+    }
+
+    fn set_player_position_anchor(&mut self, pos: f64) {
+        self.player.position_sec = pos.max(0.0);
+        if self.player.status == PlaybackStatus::Playing {
+            self.player_pos_anchor = Some((self.player.position_sec, std::time::Instant::now()));
+        } else {
+            self.player_pos_anchor = None;
+        }
+    }
+
+    fn sync_playback_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.player.status == PlaybackStatus::Playing {
+            if self.playback_tick_task.is_none() {
+                self.playback_tick_task = Some(cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(33))
+                            .await;
+                        let keep_going = this
+                            .update(cx, |view, cx| {
+                                if view.player.status == PlaybackStatus::Playing {
+                                    cx.notify();
+                                    true
+                                } else {
+                                    view.playback_tick_task = None;
+                                    false
+                                }
+                            })
+                            .unwrap_or(false);
+                        if !keep_going {
+                            break;
+                        }
+                    }
+                }));
+            }
+        } else {
+            self.playback_tick_task = None;
+        }
+    }
+
     pub(crate) fn seek_track(&mut self, track: Track, list: Vec<Track>, index: usize, ratio: f32) {
         let clamped = ratio.clamp(0.0, 1.0);
         let is_current = self.current_track.as_ref().map(|t| t.id) == Some(track.id);
         let duration = (track.duration_ms / 1000) as f64;
         if is_current {
             let target = clamped as f64 * self.player.duration_sec.max(duration);
+            self.set_player_position_anchor(target);
             self.audio.seek_to(target);
         } else {
             self.play_track_from_list(list, index);
@@ -2327,6 +2412,8 @@ impl SoundrustApp {
 
         self.player.status = PlaybackStatus::Loading;
         self.player.position_sec = 0.0;
+        self.player_pos_anchor = None;
+        self.playback_tick_task = None;
         self.player.duration_sec = (track.duration_ms / 1000) as f64;
         self.player.error = None;
 
@@ -2421,6 +2508,7 @@ impl SoundrustApp {
             return;
         }
         if self.player.position_sec > 4.0 {
+            self.set_player_position_anchor(0.0);
             self.audio.seek_to(0.0);
             return;
         }
@@ -3364,14 +3452,16 @@ impl SoundrustApp {
             }
             "right" => {
                 if self.current_track.is_some() {
-                    let target = (self.player.position_sec + 5.0).min(self.player.duration_sec);
+                    let target = (self.smooth_position_sec() + 5.0).min(self.player.duration_sec);
+                    self.set_player_position_anchor(target);
                     self.audio.seek_to(target);
                     cx.notify();
                 }
             }
             "left" => {
                 if self.current_track.is_some() {
-                    let target = (self.player.position_sec - 5.0).max(0.0);
+                    let target = (self.smooth_position_sec() - 5.0).max(0.0);
+                    self.set_player_position_anchor(target);
                     self.audio.seek_to(target);
                     cx.notify();
                 }
@@ -4333,7 +4423,7 @@ impl SoundrustApp {
                 let art = self.artwork_for(track).map(|a| a.image);
                 let samples = self.waveform_samples(track.id, STREAM_WAVE_BARS);
                 let progress = if is_active && self.player.duration_sec > 0.0 {
-                    (self.player.position_sec / self.player.duration_sec) as f32
+                    (self.smooth_position_sec() / self.player.duration_sec) as f32
                 } else {
                     0.0
                 };
@@ -4607,7 +4697,7 @@ impl SoundrustApp {
                     (track.duration_ms / 1000) as f64
                 };
                 let pos = if is_active {
-                    self.player.position_sec.clamp(0.0, dur.max(1.0))
+                    self.smooth_position_sec().clamp(0.0, dur.max(1.0))
                 } else {
                     0.0
                 };
@@ -7962,7 +8052,7 @@ impl SoundrustApp {
         let is_playing = self.player.status == PlaybackStatus::Playing;
         let is_loading = self.player.status == PlaybackStatus::Loading;
         let dur = self.player.duration_sec.max(0.0);
-        let pos = self.player.position_sec.clamp(0.0, dur.max(1.0));
+        let pos = self.smooth_position_sec().clamp(0.0, dur.max(1.0));
         let progress = if dur > 0.0 {
             (pos / dur).clamp(0.0, 1.0) as f32
         } else {

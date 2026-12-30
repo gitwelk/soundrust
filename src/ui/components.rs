@@ -637,30 +637,70 @@ pub fn mirrored_waveform_with_markers(
         .gap(px(gap_px))
         .children(samples.iter().enumerate().map(|(i, amp)| {
             let bar_ratio = (i as f32 + 0.5) / total as f32;
-            let is_played = clamped > 0.0 && (i as f32 / total as f32) <= clamped;
+            let bar_fill = (clamped * total as f32 - i as f32).clamp(0.0, 1.0);
             let has_marker = marker_bins[i];
             let up_h = (amp * upper_max).clamp(2.0, upper_max);
             let low_h = (amp * lower_max * 0.86).clamp(1.5, lower_max);
 
-            let upper_bar = if is_played {
-                div().w_full().h(px(up_h)).rounded_t(px(1.0)).bg(linear_gradient(
+            let orange_grad = || {
+                linear_gradient(
                     180.0,
                     linear_color_stop(Theme::sc_orange_bright(), 0.0),
                     linear_color_stop(Theme::sc_orange(), 1.0),
-                ))
+                )
+            };
+
+            let upper_bar = if bar_fill >= 1.0 {
+                div().w_full().h(px(up_h)).rounded_t(px(1.0)).bg(orange_grad())
+            } else if bar_fill <= 0.0 {
+                div()
+                    .w_full()
+                    .h(px(up_h))
+                    .rounded_t(px(1.0))
+                    .bg(Theme::wave_unplayed())
             } else {
                 div()
                     .w_full()
                     .h(px(up_h))
                     .rounded_t(px(1.0))
                     .bg(Theme::wave_unplayed())
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h_full()
+                            .w(gpui::relative(bar_fill))
+                            .rounded_tl(px(1.0))
+                            .bg(orange_grad()),
+                    )
             };
 
-            let lower_bar = div().w_full().h(px(low_h)).rounded_b(px(1.0)).bg(if is_played {
-                reflect_played
+            let lower_bar = if bar_fill >= 1.0 {
+                div()
+                    .w_full()
+                    .h(px(low_h))
+                    .rounded_b(px(1.0))
+                    .bg(reflect_played)
+            } else if bar_fill <= 0.0 {
+                div()
+                    .w_full()
+                    .h(px(low_h))
+                    .rounded_b(px(1.0))
+                    .bg(Theme::wave_unplayed_reflect())
             } else {
-                Theme::wave_unplayed_reflect()
-            });
+                div()
+                    .w_full()
+                    .h(px(low_h))
+                    .rounded_b(px(1.0))
+                    .bg(Theme::wave_unplayed_reflect())
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h_full()
+                            .w(gpui::relative(bar_fill))
+                            .rounded_bl(px(1.0))
+                            .bg(reflect_played),
+                    )
+            };
 
             let cb = on_seek.clone();
             div()
