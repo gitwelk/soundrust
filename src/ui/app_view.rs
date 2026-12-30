@@ -12,8 +12,9 @@ use crate::oauth::{self, OAuthTokenSet, SOUNDCLOUD_APPS_URL, SOUNDCLOUD_SIGNIN_U
 use crate::soundcloud::{SoundCloudClient, fetch_waveform, looks_like_soundcloud_url};
 use crate::theme::Theme;
 use crate::ui::components::{
-    SeekCallback, artist_avatar, brand_mark, cover_art, eq_bars, filter_pill, hairline_h,
-    hairline_v, mirrored_waveform, obsidian_btn, obsidian_icon_btn, obsidian_prism, obsidian_slab,
+    ICON_NEXT, ICON_PREV, ICON_REPEAT, ICON_REPEAT_ONE, ICON_SHUFFLE, SeekCallback, artist_avatar,
+    brand_mark, cover_art, eq_bars, filter_pill, hairline_h, hairline_v, mirrored_waveform,
+    obsidian_btn, obsidian_icon_btn, obsidian_prism, obsidian_slab, obsidian_svg_btn,
     obsidian_switch, obsidian_well, play_orb, primary_cta_btn, skeleton_card_grid,
     skeleton_stream_rows, specular_meniscus, toggle_action_btn, verified_mark,
 };
@@ -5221,9 +5222,10 @@ impl SoundrustApp {
                                                     )),
                                                 )
                                                 .child(
-                                                    obsidian_icon_btn(
+                                                    obsidian_svg_btn(
                                                         "shuffle-set-btn",
-                                                        "⇄",
+                                                        ICON_SHUFFLE,
+                                                        16.0,
                                                         self.shuffle,
                                                     )
                                                     .on_click(cx.listener(
@@ -7989,9 +7991,9 @@ impl SoundrustApp {
             let idx = self.current_index.unwrap_or(0);
             self.seek_callback(cx, t.clone(), self.queue.clone(), idx)
         });
-        let repeat_label = match self.repeat_mode {
-            RepeatMode::One => "↻¹",
-            _ => "↻",
+        let repeat_icon = match self.repeat_mode {
+            RepeatMode::One => ICON_REPEAT_ONE,
+            _ => ICON_REPEAT,
         };
         let repeat_active = self.repeat_mode != RepeatMode::Off;
 
@@ -8119,42 +8121,50 @@ impl SoundrustApp {
                                     .items_center()
                                     .gap(px(10.0))
                                     .child(
-                                        obsidian_icon_btn("dock-shuffle", "⇄", self.shuffle)
+                                        obsidian_svg_btn(
+                                            "dock-shuffle",
+                                            ICON_SHUFFLE,
+                                            16.0,
+                                            self.shuffle,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.shuffle = !this.shuffle;
+                                            this.show_toast(
+                                                if this.shuffle {
+                                                    "Shuffle enabled"
+                                                } else {
+                                                    "Shuffle disabled"
+                                                },
+                                                false,
+                                            );
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        obsidian_svg_btn("dock-prev", ICON_PREV, 16.0, false)
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.shuffle = !this.shuffle;
-                                                this.show_toast(
-                                                    if this.shuffle {
-                                                        "Shuffle enabled"
-                                                    } else {
-                                                        "Shuffle disabled"
-                                                    },
-                                                    false,
-                                                );
+                                                this.play_prev();
                                                 cx.notify();
                                             })),
                                     )
-                                    .child(obsidian_icon_btn("dock-prev", "⏮", false).on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            this.play_prev();
-                                            cx.notify();
-                                        }),
-                                    ))
                                     .child(play_orb("dock-play", is_playing, 40.0).on_click(
                                         cx.listener(|this, _, _, cx| {
                                             this.toggle_play_pause();
                                             cx.notify();
                                         }),
                                     ))
-                                    .child(obsidian_icon_btn("dock-next", "⏭", false).on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            this.play_next();
-                                            cx.notify();
-                                        }),
-                                    ))
                                     .child(
-                                        obsidian_icon_btn(
+                                        obsidian_svg_btn("dock-next", ICON_NEXT, 16.0, false)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.play_next();
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        obsidian_svg_btn(
                                             "dock-repeat",
-                                            repeat_label,
+                                            repeat_icon,
+                                            16.0,
                                             repeat_active,
                                         )
                                         .on_click(cx.listener(|this, _, _, cx| {

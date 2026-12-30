@@ -4,7 +4,7 @@ use gpui::{
     Animation, AnimationElement, AnimationExt, AnyElement, App, Div, ElementId, FontWeight, Hsla,
     IntoElement, MouseButton, ObjectFit, ParentElement, RenderImage, SharedString, Stateful,
     Styled, Window, div, img, linear_color_stop, linear_gradient, prelude::*, pulsating_between,
-    px,
+    px, svg,
 };
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
@@ -257,9 +257,17 @@ pub fn verified_mark() -> Div {
         .child("✓")
 }
 
+pub const ICON_PLAY: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M8.5 5.5L18.5 12l-10 6.5z" fill="#000" stroke="#000" stroke-width="1.6" stroke-linejoin="round"/></svg>"##;
+pub const ICON_PAUSE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#000"><rect x="6.5" y="5" width="4" height="14" rx="1.2"/><rect x="13.5" y="5" width="4" height="14" rx="1.2"/></svg>"##;
+pub const ICON_PREV: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="5" y="5.5" width="2.2" height="13" rx="1.1" fill="#000"/><path d="M18 6.5L9.5 12l8.5 5.5z" fill="#000" stroke="#000" stroke-width="1.6" stroke-linejoin="round"/></svg>"##;
+pub const ICON_NEXT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="16.8" y="5.5" width="2.2" height="13" rx="1.1" fill="#000"/><path d="M6 6.5L14.5 12L6 17.5z" fill="#000" stroke="#000" stroke-width="1.6" stroke-linejoin="round"/></svg>"##;
+pub const ICON_SHUFFLE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4h4v4"/><path d="M4 20L20 4"/><path d="M20 16v4h-4"/><path d="M15 15l5 5"/><path d="M4 4l5 5"/></svg>"##;
+pub const ICON_REPEAT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3l3 3-3 3"/><path d="M4 11V9a3 3 0 0 1 3-3h13"/><path d="M7 21l-3-3 3-3"/><path d="M20 13v2a3 3 0 0 1-3 3H4"/></svg>"##;
+pub const ICON_REPEAT_ONE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3l3 3-3 3"/><path d="M4 11V9a3 3 0 0 1 3-3h13"/><path d="M7 21l-3-3 3-3"/><path d="M20 13v2a3 3 0 0 1-3 3H4"/><path d="M11 10.6L12.3 9.5v5" stroke-width="1.8"/></svg>"##;
+
 pub fn play_orb(id: impl Into<ElementId>, is_playing: bool, size_px: f32) -> Stateful<Div> {
-    let label = if is_playing { "❚❚" } else { "▶" };
-    let font_size = (size_px * 0.34).clamp(12.0, 17.0);
+    let icon = if is_playing { ICON_PAUSE } else { ICON_PLAY };
+    let icon_size = (size_px * 0.5).clamp(15.0, 24.0);
     div()
         .id(id)
         .w(px(size_px))
@@ -269,7 +277,6 @@ pub fn play_orb(id: impl Into<ElementId>, is_playing: bool, size_px: f32) -> Sta
         .flex()
         .items_center()
         .justify_center()
-        .when(!is_playing, |el| el.pl(px(2.0)))
         .bg(linear_gradient(
             155.0,
             linear_color_stop(Theme::sc_orange_bright(), 0.0),
@@ -278,12 +285,72 @@ pub fn play_orb(id: impl Into<ElementId>, is_playing: bool, size_px: f32) -> Sta
         .border_1()
         .border_color(Theme::with_alpha(Theme::text_primary(), 0.32))
         .shadow(Theme::shadow_orange_orb())
-        .text_size(px(font_size))
-        .font_weight(FontWeight::BOLD)
-        .text_color(Theme::text_primary())
         .cursor_pointer()
         .hover(|s| s.opacity(0.92))
-        .child(label)
+        .child(
+            svg()
+                .data(icon)
+                .w(px(icon_size))
+                .h(px(icon_size))
+                .text_color(Theme::text_primary()),
+        )
+}
+
+pub fn obsidian_svg_btn(
+    id: impl Into<SharedString>,
+    icon: &'static [u8],
+    icon_size: f32,
+    active: bool,
+) -> Stateful<Div> {
+    let id = id.into();
+    let group_name = id.clone();
+    let bg = if active {
+        Theme::active_tint_bg()
+    } else {
+        Theme::with_alpha(Theme::text_primary(), 0.0)
+    };
+    let border = if active {
+        Theme::active_tint_border()
+    } else {
+        Theme::with_alpha(Theme::text_primary(), 0.0)
+    };
+    let text = if active {
+        Theme::sc_orange()
+    } else {
+        Theme::text_secondary()
+    };
+    let hover_text = if active {
+        Theme::sc_orange_bright()
+    } else {
+        Theme::text_primary()
+    };
+
+    div()
+        .id(id)
+        .group(group_name.clone())
+        .w(px(32.0))
+        .h(px(32.0))
+        .flex_shrink_0()
+        .rounded(px(8.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .cursor_pointer()
+        .hover(|s| {
+            s.bg(Theme::bg_hover())
+                .border_color(Theme::hairline_strong())
+        })
+        .child(
+            svg()
+                .data(icon)
+                .w(px(icon_size))
+                .h(px(icon_size))
+                .text_color(text)
+                .group_hover(group_name, move |s| s.text_color(hover_text)),
+        )
 }
 
 pub fn obsidian_icon_btn(
