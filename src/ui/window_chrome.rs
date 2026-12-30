@@ -148,10 +148,10 @@ fn render_control_button(button: WindowButton, is_maximized: bool) -> impl IntoE
             };
             s.opacity(1.0).bg(active_bg)
         })
-        .on_click(move |_, window, _| match button {
+        .on_click(move |_, window, cx| match button {
             WindowButton::Minimize => window.minimize_window(),
             WindowButton::Maximize => window.zoom_window(),
-            WindowButton::Close => window.remove_window(),
+            WindowButton::Close => crate::handle_window_close_button(window, cx),
         })
         .child(render_control_icon(button, is_maximized))
 }

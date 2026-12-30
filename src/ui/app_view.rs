@@ -17,6 +17,7 @@ use crate::models::{
 use crate::oauth::{self, OAuthTokenSet};
 use crate::soundcloud::{SoundCloudClient, fetch_waveform, looks_like_soundcloud_url};
 use crate::theme::Theme;
+use crate::tray::{TrayEvent, TrayService, TrayState};
 use crate::ui::components::{
     ICON_DISCOVER, ICON_EXPAND, ICON_FOLLOWING, ICON_HISTORY, ICON_LIKES, ICON_NEXT,
     ICON_PLAYLISTS, ICON_PREV, ICON_REPEAT, ICON_REPEAT_ONE, ICON_SEARCH, ICON_SETTINGS,
@@ -37,8 +38,8 @@ use gpui::{
     Animation, AnimationExt, AnyWindowHandle, App, Bounds, ClipboardItem, Context, Div,
     FocusHandle, Focusable, FontWeight, Hsla, Interpolate, IntoElement, KeyDownEvent, MouseButton,
     MouseMoveEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollHandle, SharedString,
-    SpringAnimation, SpringConfig, Styled, Window, div, ease_out_quint, linear_color_stop,
-    linear_gradient, prelude::*, px, svg,
+    SpringAnimation, SpringConfig, Styled, Window, WindowBounds, div, ease_out_quint,
+    linear_color_stop, linear_gradient, prelude::*, px, svg,
 };
 use souvlaki::{MediaControlEvent, SeekDirection};
 use std::cell::Cell;
@@ -231,6 +232,7 @@ enum AppMessage {
     },
     Audio(AudioEvent),
     MediaControl(MediaControlEvent),
+    Tray(TrayEvent),
 }
 
 struct Toast {
@@ -243,7 +245,10 @@ pub struct SoundrustApp {
     client: SoundCloudClient,
     pub(crate) audio: AudioEngine,
     media_controls: Option<MediaControlsService>,
-    window_handle: AnyWindowHandle,
+    tray: TrayService,
+    pub(crate) window_handle: AnyWindowHandle,
+    pub(crate) saved_window_bounds: Option<WindowBounds>,
+    window_visible: bool,
     pub(crate) config: AppConfig,
     msg_tx: flume::Sender<AppMessage>,
 
@@ -458,13 +463,21 @@ impl SoundrustApp {
         .detach();
 
         let focus_handle = cx.focus_handle();
-        focus_handle.focus(window, cx);
-        configure_window_chrome(window);
         let window_handle = window.window_handle();
         let media_tx = msg_tx.clone();
         let media_controls = MediaControlsService::new(window, move |evt| {
             let _ = media_tx.send(AppMessage::MediaControl(evt));
         });
+        let (tray_tx, tray_rx) = flume::unbounded();
+        let tray_msg_tx = msg_tx.clone();
+        rt.spawn(async move {
+            while let Ok(evt) = tray_rx.recv_async().await {
+                if tray_msg_tx.send(AppMessage::Tray(evt)).is_err() {
+                    break;
+                }
+            }
+        });
+        let tray = TrayService::new(rt.clone(), TrayState::default(), tray_tx);
         let local_history = config.local_history.clone();
 
         let mut view = Self {
@@ -472,7 +485,10 @@ impl SoundrustApp {
             client,
             audio,
             media_controls,
+            tray,
             window_handle,
+            saved_window_bounds: Some(window.window_bounds()),
+            window_visible: true,
             client_id_input: config.client_id.clone().unwrap_or_default(),
             oauth_token_input: config.oauth_token.clone().unwrap_or_default(),
             oauth_client_id_input: config.oauth_client_id.clone().unwrap_or_default(),
@@ -2424,6 +2440,107 @@ impl SoundrustApp {
             AppMessage::MediaControl(event) => {
                 self.handle_media_control(event, cx);
             }
+            AppMessage::Tray(event) => {
+                self.handle_tray_event(event, cx);
+            }
+        }
+    }
+
+    pub(crate) fn attach_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.window_handle = window.window_handle();
+        self.saved_window_bounds = Some(window.window_bounds());
+        configure_window_chrome(window);
+        self.focus_handle.focus(window, cx);
+        self.set_window_visible(true);
+
+        let weak = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            weak.update(cx, |view, cx| view.request_close_window(window, cx))
+                .unwrap_or(true)
+        });
+    }
+
+    pub(crate) fn set_window_visible(&mut self, visible: bool) {
+        self.window_visible = visible;
+        self.sync_tray_state();
+    }
+
+    pub(crate) fn request_close_window(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.config.close_to_tray && self.tray.is_available() {
+            self.saved_window_bounds = Some(window.window_bounds());
+            self.set_window_visible(false);
+            #[cfg(target_os = "windows")]
+            {
+                crate::tray::hide_window(window);
+                return false;
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                return true;
+            }
+        }
+        self.shutdown_tray();
+        cx.quit();
+        true
+    }
+
+    pub(crate) fn shutdown_tray(&mut self) {
+        self.tray.shutdown();
+    }
+
+    fn build_tray_state(&self) -> TrayState {
+        let is_playing = matches!(
+            self.player.status,
+            PlaybackStatus::Playing | PlaybackStatus::Loading
+        );
+        let tooltip = if let Some(track) = self.current_track.as_ref() {
+            format!("Soundrust — {} · {}", track.title, track.user.username)
+        } else {
+            "Soundrust".to_string()
+        };
+        TrayState {
+            window_visible: self.window_visible,
+            is_playing,
+            has_track: self.current_track.is_some(),
+            tooltip,
+        }
+    }
+
+    pub(crate) fn sync_tray_state(&mut self) {
+        let state = self.build_tray_state();
+        self.tray.update(state);
+    }
+
+    fn handle_tray_event(&mut self, event: TrayEvent, cx: &mut Context<Self>) {
+        match event {
+            TrayEvent::ToggleWindow => {
+                if self.window_visible {
+                    cx.defer(|cx| {
+                        crate::hide_main_window(cx);
+                    });
+                } else {
+                    cx.defer(|cx| {
+                        crate::restore_main_window(cx);
+                    });
+                }
+            }
+            TrayEvent::PlayPause => {
+                self.toggle_play_pause();
+            }
+            TrayEvent::Next => {
+                self.play_next();
+            }
+            TrayEvent::Previous => {
+                self.play_prev();
+            }
+            TrayEvent::Quit => {
+                self.shutdown_tray();
+                cx.quit();
+            }
         }
     }
 
@@ -2439,6 +2556,7 @@ impl SoundrustApp {
                 force,
             );
         }
+        self.sync_tray_state();
     }
 
     fn handle_media_control(&mut self, event: MediaControlEvent, cx: &mut Context<Self>) {
@@ -2492,12 +2610,12 @@ impl SoundrustApp {
                 self.set_volume(vol as f32);
             }
             MediaControlEvent::Raise => {
-                cx.activate(true);
-                let _ = self
-                    .window_handle
-                    .update(cx, |_, window, _| window.activate_window());
+                cx.defer(|cx| {
+                    crate::restore_main_window(cx);
+                });
             }
             MediaControlEvent::Quit => {
+                self.shutdown_tray();
                 cx.quit();
             }
             _ => {}
@@ -4745,6 +4863,7 @@ impl SoundrustApp {
                     None => "Settings",
                     Some(SettingsSection::Auth) => "Settings / Auth",
                     Some(SettingsSection::Equalizer) => "Settings / Equalizer",
+                    Some(SettingsSection::App) => "Settings / App Settings",
                 };
                 div()
                     .text_size(px(13.5))

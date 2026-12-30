@@ -19,6 +19,7 @@ pub enum NavTab {
 pub enum SettingsSection {
     Auth,
     Equalizer,
+    App,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -817,6 +818,8 @@ pub struct AppConfig {
     pub equalizer: EqualizerConfig,
     #[serde(default)]
     pub local_history: Vec<Track>,
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
 }
 
 impl Default for AppConfig {
@@ -836,6 +839,7 @@ impl Default for AppConfig {
             dynamic_rim: true,
             equalizer: EqualizerConfig::default(),
             local_history: Vec::new(),
+            close_to_tray: true,
         }
     }
 }
@@ -1174,5 +1178,18 @@ mod tests {
         assert_eq!(format_db(0.02), "0.0");
         assert_eq!(format_db(4.5), "+4.5");
         assert_eq!(format_db(-3.0), "-3.0");
+    }
+
+    #[test]
+    fn app_config_close_to_tray_defaults_true_and_round_trips() {
+        let legacy = r#"{"client_id":null,"oauth_token":null,"volume":0.7,"recent_searches":[]}"#;
+        let mut parsed: AppConfig = serde_json::from_str(legacy).unwrap();
+        assert!(parsed.close_to_tray);
+        assert!(AppConfig::default().close_to_tray);
+
+        parsed.close_to_tray = false;
+        let json = serde_json::to_string(&parsed).unwrap();
+        let reloaded: AppConfig = serde_json::from_str(&json).unwrap();
+        assert!(!reloaded.close_to_tray);
     }
 }

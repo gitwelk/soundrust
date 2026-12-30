@@ -1,10 +1,12 @@
+use crate::config::save_config;
 use crate::models::{AuthMode, NavTab, SettingsSection};
 use crate::oauth::{self, SOUNDCLOUD_APPS_URL, SOUNDCLOUD_SIGNIN_URL};
 use crate::theme::Theme;
 use crate::ui::app_view::{ActiveInput, SETTINGS_TRANSITION_DURATION, SoundrustApp};
 use crate::ui::components::{
-    ICON_ARROW_LEFT, ICON_ARROW_RIGHT, ICON_AUTH, ICON_EQUALIZER, ICON_EXTERNAL, artist_avatar,
-    hairline_h, obsidian_btn, obsidian_well, primary_cta_btn, spotlight_card,
+    ICON_APP, ICON_ARROW_LEFT, ICON_ARROW_RIGHT, ICON_AUTH, ICON_EQUALIZER, ICON_EXTERNAL,
+    artist_avatar, hairline_h, obsidian_btn, obsidian_switch, obsidian_well, primary_cta_btn,
+    spotlight_card,
 };
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, FontWeight, IntoElement, MouseMoveEvent,
@@ -41,6 +43,13 @@ const SETTINGS_CARDS: &[SettingsCardDef] = &[
         title: "Equalizer",
         description: "Shape your sound with a 10-band graphic equalizer, preamp gain, and tuned presets.",
         icon: ICON_EQUALIZER,
+    },
+    SettingsCardDef {
+        section: SettingsSection::App,
+        id: "settings-card-app",
+        title: "App Settings",
+        description: "Configure desktop integration and window behavior when closing the app.",
+        icon: ICON_APP,
     },
 ];
 
@@ -131,6 +140,7 @@ impl SoundrustApp {
             SettingsSection::Equalizer => {
                 self.render_equalizer_settings(cx).into_any_element()
             }
+            SettingsSection::App => self.render_app_settings(cx).into_any_element(),
         }
     }
 
@@ -150,6 +160,13 @@ impl SoundrustApp {
                     (Theme::sc_orange(), eq.status_summary())
                 } else {
                     (Theme::text_muted(), "Off".to_string())
+                }
+            }
+            SettingsSection::App => {
+                if self.config.close_to_tray {
+                    (Theme::sc_orange(), "Minimize to tray on close".to_string())
+                } else {
+                    (Theme::text_muted(), "Quit on close".to_string())
                 }
             }
         }
@@ -1217,5 +1234,138 @@ impl SoundrustApp {
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(Theme::text_secondary())
             .child(num)
+    }
+
+    pub(crate) fn set_close_to_tray(&mut self, enabled: bool) {
+        self.config.close_to_tray = enabled;
+        let _ = save_config(&self.config);
+    }
+
+    fn render_app_settings(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let close_to_tray = self.config.close_to_tray;
+
+        div()
+            .w_full()
+            .max_w(px(620.0))
+            .flex()
+            .flex_col()
+            .gap(px(22.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .child(
+                        div()
+                            .id("app-back-settings")
+                            .self_start()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(13.0))
+                            .text_color(Theme::text_secondary())
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(Theme::text_primary()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.navigate_to(NavTab::Settings, None, true);
+                                cx.notify();
+                            }))
+                            .child(
+                                svg()
+                                    .data(ICON_ARROW_LEFT)
+                                    .w(px(14.0))
+                                    .h(px(14.0))
+                                    .text_color(Theme::text_secondary()),
+                            )
+                            .child("Settings"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(28.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(Theme::text_primary())
+                                    .child("App Settings"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .text_color(Theme::text_secondary())
+                                    .child("Manage desktop integration and window behavior."),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .rounded(px(12.0))
+                    .bg(Theme::bg_slab_bot())
+                    .border_1()
+                    .border_color(Theme::hairline_strong())
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .px(px(20.0))
+                            .py(px(18.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(16.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(14.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Theme::text_primary())
+                                            .child("Minimize to tray on close"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .text_color(Theme::text_secondary())
+                                            .child(
+                                                "Keep Soundrust running in the system tray when closing the window.",
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if close_to_tray {
+                                                Theme::text_primary()
+                                            } else {
+                                                Theme::text_muted()
+                                            })
+                                            .child(if close_to_tray { "On" } else { "Off" }),
+                                    )
+                                    .child(
+                                        obsidian_switch("app-close-to-tray-switch", close_to_tray)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let next = !this.config.close_to_tray;
+                                                this.set_close_to_tray(next);
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
     }
 }
