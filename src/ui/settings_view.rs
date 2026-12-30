@@ -3,8 +3,8 @@ use crate::oauth::{self, SOUNDCLOUD_APPS_URL, SOUNDCLOUD_SIGNIN_URL};
 use crate::theme::Theme;
 use crate::ui::app_view::{ActiveInput, SETTINGS_TRANSITION_DURATION, SoundrustApp};
 use crate::ui::components::{
-    ICON_ARROW_LEFT, ICON_ARROW_RIGHT, ICON_AUTH, ICON_EXTERNAL, artist_avatar, hairline_h,
-    obsidian_btn, obsidian_well, primary_cta_btn, spotlight_card,
+    ICON_ARROW_LEFT, ICON_ARROW_RIGHT, ICON_AUTH, ICON_EQUALIZER, ICON_EXTERNAL, artist_avatar,
+    hairline_h, obsidian_btn, obsidian_well, primary_cta_btn, spotlight_card,
 };
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, FontWeight, IntoElement, MouseMoveEvent,
@@ -27,13 +27,22 @@ struct SettingsCardDef {
     icon: &'static [u8],
 }
 
-const SETTINGS_CARDS: &[SettingsCardDef] = &[SettingsCardDef {
-    section: SettingsSection::Auth,
-    id: "settings-card-auth",
-    title: "Auth",
-    description: "Connect your SoundCloud account, import browser sessions, or manage API credentials.",
-    icon: ICON_AUTH,
-}];
+const SETTINGS_CARDS: &[SettingsCardDef] = &[
+    SettingsCardDef {
+        section: SettingsSection::Auth,
+        id: "settings-card-auth",
+        title: "Auth",
+        description: "Connect your SoundCloud account, import browser sessions, or manage API credentials.",
+        icon: ICON_AUTH,
+    },
+    SettingsCardDef {
+        section: SettingsSection::Equalizer,
+        id: "settings-card-equalizer",
+        title: "Equalizer",
+        description: "Shape your sound with a 10-band graphic equalizer, preamp gain, and tuned presets.",
+        icon: ICON_EQUALIZER,
+    },
+];
 
 impl SoundrustApp {
     pub(crate) fn render_settings(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -119,6 +128,9 @@ impl SoundrustApp {
     ) -> AnyElement {
         match section {
             SettingsSection::Auth => self.render_auth_settings(cx).into_any_element(),
+            SettingsSection::Equalizer => {
+                self.render_equalizer_settings(cx).into_any_element()
+            }
         }
     }
 
@@ -130,6 +142,14 @@ impl SoundrustApp {
                     (Theme::success(), format!("Signed in as {name}"))
                 } else {
                     (Theme::text_muted(), "Not signed in".to_string())
+                }
+            }
+            SettingsSection::Equalizer => {
+                let eq = &self.config.equalizer;
+                if eq.enabled {
+                    (Theme::sc_orange(), eq.status_summary())
+                } else {
+                    (Theme::text_muted(), "Off".to_string())
                 }
             }
         }

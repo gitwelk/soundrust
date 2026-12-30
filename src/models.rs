@@ -18,6 +18,7 @@ pub enum NavTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSection {
     Auth,
+    Equalizer,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -525,6 +526,214 @@ fn default_redirect_uri() -> String {
     "http://127.0.0.1:42069/callback".to_string()
 }
 
+pub const EQ_BAND_COUNT: usize = 10;
+pub const EQ_FREQUENCIES: [u32; EQ_BAND_COUNT] = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+pub const EQ_FREQ_LABELS: [&str; EQ_BAND_COUNT] = [
+    "32", "64", "125", "250", "500", "1k", "2k", "4k", "8k", "16k",
+];
+pub const EQ_MIN_DB: f32 = -12.0;
+pub const EQ_MAX_DB: f32 = 12.0;
+pub const EQ_PREAMP_MIN_DB: f32 = -12.0;
+pub const EQ_PREAMP_MAX_DB: f32 = 6.0;
+
+#[derive(Debug, Clone, Copy)]
+pub struct EqualizerPreset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub preamp_db: f32,
+    pub gains: [f32; EQ_BAND_COUNT],
+}
+
+pub const EQ_PRESETS: &[EqualizerPreset] = &[
+    EqualizerPreset {
+        id: "flat",
+        label: "Flat",
+        preamp_db: 0.0,
+        gains: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    },
+    EqualizerPreset {
+        id: "bass_boost",
+        label: "Bass Boost",
+        preamp_db: -2.5,
+        gains: [5.5, 4.5, 3.0, 1.5, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0],
+    },
+    EqualizerPreset {
+        id: "electronic",
+        label: "Electronic",
+        preamp_db: -2.0,
+        gains: [4.5, 3.5, 1.5, -1.0, -2.0, 0.5, 1.5, 3.0, 4.0, 3.5],
+    },
+    EqualizerPreset {
+        id: "hip_hop",
+        label: "Hip-Hop",
+        preamp_db: -2.5,
+        gains: [5.0, 4.0, 2.0, 1.5, -1.0, -1.0, 1.0, 0.5, 2.0, 2.5],
+    },
+    EqualizerPreset {
+        id: "vocal",
+        label: "Vocal",
+        preamp_db: -1.5,
+        gains: [-2.0, -1.5, -0.5, 1.0, 3.0, 3.5, 3.0, 1.5, 0.5, 0.0],
+    },
+    EqualizerPreset {
+        id: "rock",
+        label: "Rock",
+        preamp_db: -2.0,
+        gains: [4.0, 3.0, 1.5, -1.5, -2.0, 0.5, 2.5, 3.5, 3.5, 2.5],
+    },
+    EqualizerPreset {
+        id: "acoustic",
+        label: "Acoustic",
+        preamp_db: -1.5,
+        gains: [2.5, 2.0, 1.5, 0.5, 1.5, 1.5, 2.0, 2.5, 2.0, 1.0],
+    },
+    EqualizerPreset {
+        id: "late_night",
+        label: "Late Night",
+        preamp_db: -1.0,
+        gains: [2.5, 2.0, 0.5, -0.5, 0.0, 0.5, 1.0, -1.0, -2.5, -4.0],
+    },
+    EqualizerPreset {
+        id: "bright",
+        label: "Bright",
+        preamp_db: -2.0,
+        gains: [-1.0, -0.5, 0.0, 0.0, 0.5, 1.5, 3.0, 4.0, 4.5, 4.0],
+    },
+    EqualizerPreset {
+        id: "club",
+        label: "Club",
+        preamp_db: -2.5,
+        gains: [3.5, 4.5, 3.0, 0.5, -1.5, 1.0, 2.5, 3.5, 2.5, 1.5],
+    },
+];
+
+fn default_eq_gains() -> [f32; EQ_BAND_COUNT] {
+    [0.0; EQ_BAND_COUNT]
+}
+
+fn default_eq_preset() -> String {
+    "flat".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EqualizerConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub preamp_db: f32,
+    #[serde(default = "default_eq_gains")]
+    pub gains: [f32; EQ_BAND_COUNT],
+    #[serde(default = "default_eq_preset")]
+    pub preset_id: String,
+}
+
+impl Default for EqualizerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preamp_db: 0.0,
+            gains: default_eq_gains(),
+            preset_id: default_eq_preset(),
+        }
+    }
+}
+
+impl EqualizerConfig {
+    pub fn clamped(&self) -> Self {
+        let mut gains = self.gains;
+        for g in &mut gains {
+            *g = if g.is_finite() {
+                (*g * 2.0).round() * 0.5
+            } else {
+                0.0
+            }
+            .clamp(EQ_MIN_DB, EQ_MAX_DB);
+        }
+        let preamp_db = if self.preamp_db.is_finite() {
+            (self.preamp_db * 2.0).round() * 0.5
+        } else {
+            0.0
+        }
+        .clamp(EQ_PREAMP_MIN_DB, EQ_PREAMP_MAX_DB);
+        Self {
+            enabled: self.enabled,
+            preamp_db,
+            gains,
+            preset_id: self.preset_id.clone(),
+        }
+    }
+
+    pub fn is_flat(&self) -> bool {
+        self.preamp_db.abs() < 0.05 && self.gains.iter().all(|g| g.abs() < 0.05)
+    }
+
+    pub fn has_boost(&self) -> bool {
+        self.preamp_db > 0.05 || self.gains.iter().any(|&g| g > 0.05)
+    }
+
+    pub fn recommended_preamp(&self) -> f32 {
+        let max_gain = self.gains.iter().copied().fold(0.0f32, f32::max);
+        let raw = -(max_gain * 0.55).min(EQ_PREAMP_MIN_DB.abs());
+        (raw * 2.0).round() * 0.5
+    }
+
+    pub fn matching_preset(&self) -> Option<&'static EqualizerPreset> {
+        EQ_PRESETS.iter().find(|p| {
+            (p.preamp_db - self.preamp_db).abs() < 0.05
+                && p.gains
+                    .iter()
+                    .zip(self.gains.iter())
+                    .all(|(a, b)| (a - b).abs() < 0.05)
+        })
+    }
+
+    pub fn sync_preset_id(&mut self) {
+        self.preset_id = self
+            .matching_preset()
+            .map(|p| p.id.to_string())
+            .unwrap_or_else(|| "custom".to_string());
+    }
+
+    pub fn apply_preset(&mut self, preset: &EqualizerPreset) {
+        self.preamp_db = preset.preamp_db;
+        self.gains = preset.gains;
+        self.preset_id = preset.id.to_string();
+    }
+
+    pub fn reset(&mut self) {
+        if let Some(flat) = EQ_PRESETS.first() {
+            self.apply_preset(flat);
+        } else {
+            self.preamp_db = 0.0;
+            self.gains = default_eq_gains();
+            self.preset_id = default_eq_preset();
+        }
+    }
+
+    pub fn active_preset_label(&self) -> &'static str {
+        self.matching_preset()
+            .map(|p| p.label)
+            .unwrap_or("Custom")
+    }
+
+    pub fn status_summary(&self) -> String {
+        if !self.enabled {
+            "Off".to_string()
+        } else {
+            format!("On · {}", self.active_preset_label())
+        }
+    }
+}
+
+pub fn format_db(db: f32) -> String {
+    let rounded = if db.abs() < 0.05 { 0.0 } else { db };
+    if rounded > 0.0 {
+        format!("+{rounded:.1}")
+    } else {
+        format!("{rounded:.1}")
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum AuthMode {
     #[default]
@@ -605,6 +814,8 @@ pub struct AppConfig {
     #[serde(default = "default_dynamic_rim")]
     pub dynamic_rim: bool,
     #[serde(default)]
+    pub equalizer: EqualizerConfig,
+    #[serde(default)]
     pub local_history: Vec<Track>,
 }
 
@@ -623,6 +834,7 @@ impl Default for AppConfig {
             recent_searches: Vec::new(),
             recent_search_items: Vec::new(),
             dynamic_rim: true,
+            equalizer: EqualizerConfig::default(),
             local_history: Vec::new(),
         }
     }
@@ -929,5 +1141,38 @@ mod tests {
             &reloaded.recent_search_items[0],
             RecentSearchItem::Playlist { playlist } if playlist.id == 9 && playlist.needs_hydration
         ));
+    }
+
+    #[test]
+    fn equalizer_preset_matching_and_config_default() {
+        let legacy = r#"{"client_id":null,"oauth_token":null,"volume":0.7,"recent_searches":[]}"#;
+        let parsed: AppConfig = serde_json::from_str(legacy).unwrap();
+        assert!(!parsed.equalizer.enabled);
+        assert!(parsed.equalizer.is_flat());
+        assert_eq!(parsed.equalizer.active_preset_label(), "Flat");
+
+        let mut eq = parsed.equalizer;
+        eq.enabled = true;
+        eq.apply_preset(&EQ_PRESETS[1]);
+        assert_eq!(eq.active_preset_label(), "Bass Boost");
+        assert_eq!(eq.status_summary(), "On · Bass Boost");
+
+        eq.gains[0] = 7.0;
+        eq.sync_preset_id();
+        assert_eq!(eq.preset_id, "custom");
+        assert_eq!(eq.active_preset_label(), "Custom");
+
+        eq.reset();
+        assert!(eq.enabled);
+        assert!(eq.is_flat());
+        assert_eq!(eq.active_preset_label(), "Flat");
+    }
+
+    #[test]
+    fn format_db_avoids_negative_zero() {
+        assert_eq!(format_db(-0.0), "0.0");
+        assert_eq!(format_db(0.02), "0.0");
+        assert_eq!(format_db(4.5), "+4.5");
+        assert_eq!(format_db(-3.0), "-3.0");
     }
 }

@@ -25,6 +25,7 @@ use crate::ui::components::{
     obsidian_slab, obsidian_svg_btn, obsidian_well, play_orb, primary_cta_btn, skeleton_card_grid,
     skeleton_stream_rows, specular_meniscus, toggle_action_btn, verified_mark,
 };
+use crate::ui::equalizer_view::EqDragTarget;
 use crate::ui::settings_view::AuthMethodTab;
 use crate::ui::window_chrome::{
     apply_window_drag, block_window_drag, client_tiling, configure_window_chrome,
@@ -33,11 +34,11 @@ use crate::ui::window_chrome::{
 #[cfg(target_os = "linux")]
 use crate::ui::window_chrome::wrap_with_window_frame;
 use gpui::{
-    Animation, AnimationExt, AnyWindowHandle, App, ClipboardItem, Context, Div, FocusHandle,
-    Focusable, FontWeight, Hsla, Interpolate, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement, Pixels, Point, Render, RenderImage, ScrollHandle, SharedString, SpringAnimation,
-    SpringConfig, Styled, Window, div, ease_out_quint, linear_color_stop, linear_gradient,
-    prelude::*, px, svg,
+    Animation, AnimationExt, AnyWindowHandle, App, Bounds, ClipboardItem, Context, Div,
+    FocusHandle, Focusable, FontWeight, Hsla, Interpolate, IntoElement, KeyDownEvent, MouseButton,
+    MouseMoveEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollHandle, SharedString,
+    SpringAnimation, SpringConfig, Styled, Window, div, ease_out_quint, linear_color_stop,
+    linear_gradient, prelude::*, px, svg,
 };
 use souvlaki::{MediaControlEvent, SeekDirection};
 use std::cell::Cell;
@@ -243,7 +244,7 @@ pub struct SoundrustApp {
     pub(crate) audio: AudioEngine,
     media_controls: Option<MediaControlsService>,
     window_handle: AnyWindowHandle,
-    config: AppConfig,
+    pub(crate) config: AppConfig,
     msg_tx: flume::Sender<AppMessage>,
 
     pub(crate) focus_handle: FocusHandle,
@@ -285,6 +286,10 @@ pub struct SoundrustApp {
     pub(crate) settings_section: Option<SettingsSection>,
     pub(crate) auth_method_tab: AuthMethodTab,
     pub(crate) settings_pointer_pos: Option<Point<Pixels>>,
+    pub(crate) eq_drag: Option<EqDragTarget>,
+    pub(crate) eq_canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub(crate) eq_preamp_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub(crate) eq_last_ipc_send: std::time::Instant,
 
     pub(crate) auth: AuthStatus,
     loading_discover: bool,
@@ -425,7 +430,7 @@ impl SoundrustApp {
         );
         let audio = {
             let _guard = rt.enter();
-            AudioEngine::spawn(config.volume)
+            AudioEngine::spawn(config.volume, config.equalizer.clone())
         };
         let (msg_tx, msg_rx) = flume::unbounded();
 
@@ -514,6 +519,10 @@ impl SoundrustApp {
             settings_section: None,
             auth_method_tab: AuthMethodTab::Browser,
             settings_pointer_pos: None,
+            eq_drag: None,
+            eq_canvas_bounds: Rc::new(Cell::new(Bounds::default())),
+            eq_preamp_bounds: Rc::new(Cell::new(Bounds::default())),
+            eq_last_ipc_send: std::time::Instant::now(),
             auth: AuthStatus {
                 client_id_ready: false,
                 authenticated: false,
@@ -4735,6 +4744,7 @@ impl SoundrustApp {
                 let title = match self.settings_section {
                     None => "Settings",
                     Some(SettingsSection::Auth) => "Settings / Auth",
+                    Some(SettingsSection::Equalizer) => "Settings / Equalizer",
                 };
                 div()
                     .text_size(px(13.5))
@@ -8643,6 +8653,27 @@ impl Render for SoundrustApp {
             .id("soundrust-root")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if this.handle_eq_drag_move(event.position) {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.finish_eq_drag() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.finish_eq_drag() {
+                        cx.notify();
+                    }
+                }),
+            )
             .relative()
             .size_full()
             .overflow_hidden()

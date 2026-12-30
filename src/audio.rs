@@ -1,4 +1,4 @@
-use crate::models::{PlaybackStatus, PlayerSnapshot};
+use crate::models::{EQ_FREQUENCIES, EqualizerConfig, PlaybackStatus, PlayerSnapshot};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -16,6 +16,7 @@ pub enum AudioCommand {
     SeekTo(f64),
     SetVolume(f32),
     SetMuted(bool),
+    SetEqualizer(EqualizerConfig),
     Shutdown,
 }
 
@@ -41,13 +42,37 @@ pub fn check_mpv_installed() -> bool {
         .unwrap_or(false)
 }
 
+pub fn build_mpv_eq_filter(config: &EqualizerConfig) -> String {
+    let clamped = config.clamped();
+    if !clamped.enabled || clamped.is_flat() {
+        return String::new();
+    }
+    let mut parts = Vec::with_capacity(EQ_FREQUENCIES.len() + 2);
+    if clamped.preamp_db.abs() >= 0.05 {
+        parts.push(format!("volume=volume={:.1}dB", clamped.preamp_db));
+    }
+    for (freq, gain) in EQ_FREQUENCIES.iter().zip(clamped.gains.iter()) {
+        if gain.abs() >= 0.05 {
+            parts.push(format!("equalizer=f={freq}:t=o:w=1:g={gain:.1}"));
+        }
+    }
+    if clamped.has_boost() {
+        parts.push("alimiter=limit=0.98:attack=5:release=50:level=disabled".to_string());
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("lavfi=[{}]", parts.join(","))
+    }
+}
+
 impl AudioEngine {
-    pub fn spawn(initial_volume: f32) -> Self {
+    pub fn spawn(initial_volume: f32, initial_eq: EqualizerConfig) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = flume::unbounded();
 
         tokio::spawn(async move {
-            run_audio_actor(cmd_rx, event_tx, initial_volume).await;
+            run_audio_actor(cmd_rx, event_tx, initial_volume, initial_eq).await;
         });
 
         Self { cmd_tx, event_rx }
@@ -83,6 +108,10 @@ impl AudioEngine {
 
     pub fn set_muted(&self, muted: bool) {
         let _ = self.cmd_tx.send(AudioCommand::SetMuted(muted));
+    }
+
+    pub fn set_equalizer(&self, config: EqualizerConfig) {
+        let _ = self.cmd_tx.send(AudioCommand::SetEqualizer(config));
     }
 }
 
@@ -328,6 +357,7 @@ async fn run_audio_actor(
     mut cmd_rx: mpsc::UnboundedReceiver<AudioCommand>,
     event_tx: flume::Sender<AudioEvent>,
     initial_volume: f32,
+    initial_eq: EqualizerConfig,
 ) {
     let mpv_installed = tokio::task::spawn_blocking(check_mpv_installed)
         .await
@@ -343,6 +373,8 @@ async fn run_audio_actor(
     let mut session: Option<MpvSession> = None;
     let mut pending_load = false;
     let mut paused_for_cache = false;
+    let mut current_eq = initial_eq.clamped();
+    let mut last_applied_af = String::new();
     let mut last_emit = std::time::Instant::now();
 
     loop {
@@ -350,7 +382,7 @@ async fn run_audio_actor(
             tokio::select! {
                 cmd = cmd_rx.recv() => {
                     let Some(cmd) = cmd else { break };
-                    if handle_command(cmd, &mut session, &mut snap, &event_tx, &mut pending_load, &mut paused_for_cache).await {
+                    if handle_command(cmd, &mut session, &mut snap, &event_tx, &mut pending_load, &mut paused_for_cache, &mut current_eq, &mut last_applied_af).await {
                         break;
                     }
                     last_emit = std::time::Instant::now();
@@ -361,6 +393,7 @@ async fn run_audio_actor(
                         None => {
                             session = None;
                             paused_for_cache = false;
+                            last_applied_af.clear();
                             if snap.status == PlaybackStatus::Playing || snap.status == PlaybackStatus::Loading {
                                 snap.status = PlaybackStatus::Stopped;
                                 snap.error = Some("mpv process exited unexpectedly".to_string());
@@ -374,7 +407,7 @@ async fn run_audio_actor(
             let Some(cmd) = cmd_rx.recv().await else {
                 break;
             };
-            if handle_command(cmd, &mut session, &mut snap, &event_tx, &mut pending_load, &mut paused_for_cache).await {
+            if handle_command(cmd, &mut session, &mut snap, &event_tx, &mut pending_load, &mut paused_for_cache, &mut current_eq, &mut last_applied_af).await {
                 break;
             }
             last_emit = std::time::Instant::now();
@@ -382,6 +415,7 @@ async fn run_audio_actor(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_command(
     cmd: AudioCommand,
     session: &mut Option<MpvSession>,
@@ -389,6 +423,8 @@ async fn handle_command(
     event_tx: &flume::Sender<AudioEvent>,
     pending_load: &mut bool,
     paused_for_cache: &mut bool,
+    current_eq: &mut EqualizerConfig,
+    last_applied_af: &mut String,
 ) -> bool {
     match cmd {
         AudioCommand::LoadUrl { url, title, duration_sec } => {
@@ -404,6 +440,7 @@ async fn handle_command(
                 match MpvSession::start().await {
                     Ok(proc) => {
                         snap.mpv_available = true;
+                        last_applied_af.clear();
                         *session = Some(proc);
                     }
                     Err(err) => {
@@ -418,6 +455,11 @@ async fn handle_command(
             }
 
             if let Some(sess) = session.as_mut() {
+                let af = build_mpv_eq_filter(current_eq);
+                if af != *last_applied_af {
+                    let _ = sess.send_command(json!(["set_property", "af", af])).await;
+                    *last_applied_af = af;
+                }
                 let _ = sess.send_command(json!(["set_property", "volume", snap.volume * 100.0])).await;
                 let _ = sess.send_command(json!(["set_property", "mute", snap.muted])).await;
                 let _ = sess.send_command(json!(["set_property", "force-media-title", title])).await;
@@ -427,6 +469,7 @@ async fn handle_command(
                     snap.status = PlaybackStatus::Stopped;
                     snap.error = Some(err);
                     *session = None;
+                    last_applied_af.clear();
                     let _ = event_tx.send(AudioEvent::Snapshot(snap.clone()));
                 }
             }
@@ -494,6 +537,16 @@ async fn handle_command(
             }
             let _ = event_tx.send(AudioEvent::Snapshot(snap.clone()));
         }
+        AudioCommand::SetEqualizer(eq) => {
+            *current_eq = eq.clamped();
+            let af = build_mpv_eq_filter(current_eq);
+            if let Some(sess) = session.as_mut()
+                && af != *last_applied_af
+            {
+                let _ = sess.send_command(json!(["set_property", "af", af])).await;
+                *last_applied_af = af;
+            }
+        }
         AudioCommand::Shutdown => {
             if let Some(sess) = session.as_mut() {
                 let _ = sess.send_command(json!(["quit"])).await;
@@ -502,4 +555,49 @@ async fn handle_command(
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_mpv_eq_filter_handles_disabled_and_flat() {
+        let mut cfg = EqualizerConfig::default();
+        assert_eq!(build_mpv_eq_filter(&cfg), "");
+
+        cfg.enabled = true;
+        assert_eq!(build_mpv_eq_filter(&cfg), "");
+    }
+
+    #[test]
+    fn build_mpv_eq_filter_includes_preamp_bands_and_limiter_when_boosted() {
+        let mut cfg = EqualizerConfig {
+            enabled: true,
+            preamp_db: -2.5,
+            ..Default::default()
+        };
+        cfg.gains[0] = 5.5;
+        cfg.gains[4] = -2.0;
+        let af = build_mpv_eq_filter(&cfg);
+        assert_eq!(
+            af,
+            "lavfi=[volume=volume=-2.5dB,equalizer=f=32:t=o:w=1:g=5.5,equalizer=f=500:t=o:w=1:g=-2.0,alimiter=limit=0.98:attack=5:release=50:level=disabled]"
+        );
+    }
+
+    #[test]
+    fn build_mpv_eq_filter_omits_limiter_for_cut_only() {
+        let mut cfg = EqualizerConfig {
+            enabled: true,
+            preamp_db: -1.0,
+            ..Default::default()
+        };
+        cfg.gains[2] = -3.0;
+        let af = build_mpv_eq_filter(&cfg);
+        assert_eq!(
+            af,
+            "lavfi=[volume=volume=-1.0dB,equalizer=f=125:t=o:w=1:g=-3.0]"
+        );
+    }
 }
