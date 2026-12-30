@@ -56,6 +56,7 @@ pub(crate) const DOCK_WAVE_BARS: usize = 56;
 pub(crate) const TRACK_WAVE_BARS: usize = 96;
 
 pub(crate) const SETTINGS_TRANSITION_DURATION: Duration = Duration::from_millis(280);
+const DISCOVER_TRANSITION_DURATION: Duration = Duration::from_millis(220);
 
 #[derive(Debug, Clone)]
 pub(crate) struct SettingsTransition {
@@ -63,6 +64,13 @@ pub(crate) struct SettingsTransition {
     pub(crate) started_at: std::time::Instant,
     pub(crate) dir: f32,
     pub(crate) generation: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DiscoverTransition {
+    started_at: std::time::Instant,
+    dir: f32,
+    generation: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +93,16 @@ enum DiscoverTab {
     Stream,
     Charts,
     Sets,
+}
+
+impl DiscoverTab {
+    fn index(self) -> usize {
+        match self {
+            DiscoverTab::Stream => 0,
+            DiscoverTab::Charts => 1,
+            DiscoverTab::Sets => 2,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,6 +273,9 @@ pub struct SoundrustApp {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) active_tab: NavTab,
     discover_tab: DiscoverTab,
+    discover_transition: Option<DiscoverTransition>,
+    discover_transition_gen: u64,
+    discover_tab_rects: Rc<Cell<Option<[(f32, f32); 3]>>>,
     likes_tab: LikesTab,
     search_tab: SearchTab,
     inspector_open: bool,
@@ -511,6 +532,9 @@ impl SoundrustApp {
             focus_handle,
             active_tab: NavTab::Discover,
             discover_tab: DiscoverTab::Stream,
+            discover_transition: None,
+            discover_transition_gen: 0,
+            discover_tab_rects: Rc::new(Cell::new(None)),
             likes_tab: LikesTab::Tracks,
             search_tab: SearchTab::All,
             inspector_open: true,
@@ -700,10 +724,26 @@ impl SoundrustApp {
             self.last_sidebar_tab_idx = idx;
         }
         self.settings_transition = None;
+        self.discover_transition = None;
         self.nav_transition_gen = self.nav_transition_gen.wrapping_add(1).max(1);
         self.breadcrumb_transition_gen = self.breadcrumb_transition_gen.wrapping_add(1).max(1);
         self.breadcrumb_transition_dir = self.nav_transition_dir;
         self.breadcrumb_transition_horizontal = false;
+    }
+
+    fn set_discover_tab(&mut self, next: DiscoverTab) {
+        let prev = self.discover_tab;
+        if prev == next {
+            return;
+        }
+        let dir = if next.index() > prev.index() { 1.0 } else { -1.0 };
+        self.discover_tab = next;
+        self.discover_transition_gen = self.discover_transition_gen.wrapping_add(1).max(1);
+        self.discover_transition = Some(DiscoverTransition {
+            started_at: std::time::Instant::now(),
+            dir,
+            generation: self.discover_transition_gen,
+        });
     }
 
     fn record_settings_transition(&mut self, from: Option<SettingsSection>, dir: f32) {
@@ -4876,32 +4916,151 @@ impl SoundrustApp {
 
         let center_control = if self.active_tab == NavTab::Discover {
             let dt = self.discover_tab;
+            let active_idx = dt.index();
+            let rects_cell = self.discover_tab_rects.clone();
+            let (target_x, target_w, measured) = match rects_cell.get() {
+                Some(rects) => (rects[active_idx].0, rects[active_idx].1, true),
+                None => (0.0, 0.0, false),
+            };
+            let pill_spring = SpringConfig::new(500.0, 38.0, 1.0);
+            let label_spring = SpringConfig::new(460.0, 38.0, 1.0);
+            let hover_bg = Theme::with_alpha(Theme::text_primary(), 0.045);
+            let tabs = [
+                (DiscoverTab::Stream, "dtab-stream", "Stream"),
+                (DiscoverTab::Charts, "dtab-charts", "Charts"),
+                (DiscoverTab::Sets, "dtab-sets", "Sets"),
+            ];
+
+            let indicator = if measured {
+                div()
+                    .id("dtab-indicator")
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(Theme::hairline_strong())
+                    .bg(linear_gradient(
+                        180.0,
+                        linear_color_stop(Theme::bg_prism_top(), 0.0),
+                        linear_color_stop(Theme::bg_slab_top(), 1.0),
+                    ))
+                    .with_spring(
+                        "dtab-indicator-x",
+                        SpringAnimation::new(pill_spring)
+                            .to(target_x)
+                            .with_epsilon(0.1),
+                        |el, x| el.left(px(x)),
+                    )
+                    .with_spring(
+                        "dtab-indicator-w",
+                        SpringAnimation::new(pill_spring)
+                            .to(target_w)
+                            .with_epsilon(0.1),
+                        |el, w| el.map_element(|inner| inner.w(px(w))),
+                    )
+                    .into_any_element()
+            } else {
+                div().absolute().w_0().h_0().into_any_element()
+            };
+
             Some(
                 obsidian_well()
                     .p(px(3.0))
                     .rounded(px(10.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(2.0))
                     .child(
-                        Self::render_segmented_tab("dtab-stream", "Stream", dt == DiscoverTab::Stream)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.discover_tab = DiscoverTab::Stream;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Self::render_segmented_tab("dtab-charts", "Charts", dt == DiscoverTab::Charts)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.discover_tab = DiscoverTab::Charts;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Self::render_segmented_tab("dtab-sets", "Sets", dt == DiscoverTab::Sets)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.discover_tab = DiscoverTab::Sets;
-                                cx.notify();
+                        div()
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .on_children_prepainted(move |bounds, window, _| {
+                                if bounds.len() >= 4 {
+                                    let base_x = f32::from(bounds[1].origin.x);
+                                    let next = [
+                                        (
+                                            f32::from(bounds[1].origin.x) - base_x,
+                                            f32::from(bounds[1].size.width),
+                                        ),
+                                        (
+                                            f32::from(bounds[2].origin.x) - base_x,
+                                            f32::from(bounds[2].size.width),
+                                        ),
+                                        (
+                                            f32::from(bounds[3].origin.x) - base_x,
+                                            f32::from(bounds[3].size.width),
+                                        ),
+                                    ];
+                                    let changed = match rects_cell.get() {
+                                        None => true,
+                                        Some(prev) => prev.iter().zip(next.iter()).any(|(a, b)| {
+                                            (a.0 - b.0).abs() > 0.5 || (a.1 - b.1).abs() > 0.5
+                                        }),
+                                    };
+                                    if changed {
+                                        rects_cell.set(Some(next));
+                                        window.request_animation_frame();
+                                    }
+                                }
+                            })
+                            .child(indicator)
+                            .children(tabs.into_iter().map(|(tab, id, label)| {
+                                let active = dt == tab;
+                                let target_active = if active { 1.0_f32 } else { 0.0_f32 };
+                                div()
+                                    .id(id)
+                                    .relative()
+                                    .px(px(12.0))
+                                    .py(px(5.0))
+                                    .rounded(px(7.0))
+                                    .text_size(px(12.5))
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .border_1()
+                                    .cursor_pointer()
+                                    .when(active && !measured, |el| {
+                                        el.bg(linear_gradient(
+                                            180.0,
+                                            linear_color_stop(Theme::bg_prism_top(), 0.0),
+                                            linear_color_stop(Theme::bg_slab_top(), 1.0),
+                                        ))
+                                        .border_color(Theme::hairline_strong())
+                                    })
+                                    .when(!(active && !measured), |el| {
+                                        el.border_color(Theme::with_alpha(
+                                            Theme::text_primary(),
+                                            0.0,
+                                        ))
+                                    })
+                                    .when(!active, |el| el.hover(|s| s.bg(hover_bg)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_discover_tab(tab);
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("dtab-label-{label}")))
+                                            .child(label)
+                                            .with_spring(
+                                                SharedString::from(format!(
+                                                    "dtab-label-color-{label}"
+                                                )),
+                                                SpringAnimation::new(label_spring)
+                                                    .to(target_active)
+                                                    .with_epsilon(0.01),
+                                                |el, t| {
+                                                    let color = Hsla::interpolate(
+                                                        Theme::text_secondary(),
+                                                        Theme::text_primary(),
+                                                        t.clamp(0.0, 1.0),
+                                                    );
+                                                    el.text_color(color)
+                                                },
+                                            ),
+                                    )
                             })),
                     ),
             )
@@ -5421,6 +5580,13 @@ impl SoundrustApp {
     }
 
     fn render_discover(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        if self
+            .discover_transition
+            .is_some_and(|tr| tr.started_at.elapsed() >= DISCOVER_TRANSITION_DURATION)
+        {
+            self.discover_transition = None;
+        }
+        let discover_transition = self.discover_transition;
         let rim = self.effective_rim_accent();
         let all_tracks = self.discover_tracks.clone();
         let featured = self
@@ -5755,176 +5921,205 @@ impl SoundrustApp {
                         ),
                 )
             })
-            .when(is_charts, |el| {
-                let kind = self.chart_kind;
-                el.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.0))
-                        .child(
+            .child({
+                let tab_body = div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .gap(px(26.0))
+                    .when(is_charts, |el| {
+                        let kind = self.chart_kind;
+                        el.child(
                             div()
                                 .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    filter_pill("ckind-top", "Top 50", kind == ChartKind::Top)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.chart_kind = ChartKind::Top;
-                                            this.refresh_charts(false);
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    filter_pill(
-                                        "ckind-trending",
-                                        "Trending",
-                                        kind == ChartKind::Trending,
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.chart_kind = ChartKind::Trending;
-                                        this.refresh_charts(false);
-                                        cx.notify();
-                                    })),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap(px(6.0))
-                                .children(CHART_GENRES.iter().enumerate().map(|(i, g)| {
-                                    filter_pill(
-                                        SharedString::from(format!("genre-{i}")),
-                                        g.label,
-                                        self.chart_genre_idx == i,
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.chart_genre_idx = i;
-                                        this.refresh_charts(false);
-                                        cx.notify();
-                                    }))
-                                })),
-                        ),
-                )
-            })
-            .when(show_sets && !playlists.is_empty(), |el| {
-                let heading = if self.discover_tab == DiscoverTab::Sets {
-                    "All SoundCloud sets"
-                } else {
-                    "Your sets"
-                };
-                let slice = if self.discover_tab == DiscoverTab::Sets {
-                    playlists.clone()
-                } else {
-                    playlists.iter().take(4).cloned().collect()
-                };
-                el.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(14.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
+                                .flex_col()
+                                .gap(px(10.0))
                                 .child(
                                     div()
-                                        .text_size(px(20.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(Theme::text_primary())
-                                        .child(heading),
-                                )
-                                .when(self.discover_tab != DiscoverTab::Sets, |h| {
-                                    h.child(
-                                        div()
-                                            .id("view-all-sets")
-                                            .text_size(px(13.0))
-                                            .text_color(Theme::text_secondary())
-                                            .cursor_pointer()
-                                            .hover(|s| s.text_color(Theme::text_primary()))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            filter_pill(
+                                                "ckind-top",
+                                                "Top 50",
+                                                kind == ChartKind::Top,
+                                            )
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.navigate_to(NavTab::Playlists, None, true);
+                                                this.chart_kind = ChartKind::Top;
+                                                this.refresh_charts(false);
+                                                cx.notify();
+                                            })),
+                                        )
+                                        .child(
+                                            filter_pill(
+                                                "ckind-trending",
+                                                "Trending",
+                                                kind == ChartKind::Trending,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.chart_kind = ChartKind::Trending;
+                                                this.refresh_charts(false);
+                                                cx.notify();
+                                            })),
+                                        ),
+                                )
+                                .child(
+                                    div().flex().flex_wrap().gap(px(6.0)).children(
+                                        CHART_GENRES.iter().enumerate().map(|(i, g)| {
+                                            filter_pill(
+                                                SharedString::from(format!("genre-{i}")),
+                                                g.label,
+                                                self.chart_genre_idx == i,
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.chart_genre_idx = i;
+                                                this.refresh_charts(false);
                                                 cx.notify();
                                             }))
-                                            .child("View all sets"),
+                                        }),
+                                    ),
+                                ),
+                        )
+                    })
+                    .when(show_sets && !playlists.is_empty(), |el| {
+                        let heading = if self.discover_tab == DiscoverTab::Sets {
+                            "All SoundCloud sets"
+                        } else {
+                            "Your sets"
+                        };
+                        let slice = if self.discover_tab == DiscoverTab::Sets {
+                            playlists.clone()
+                        } else {
+                            playlists.iter().take(4).cloned().collect()
+                        };
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(14.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(20.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Theme::text_primary())
+                                                .child(heading),
+                                        )
+                                        .when(self.discover_tab != DiscoverTab::Sets, |h| {
+                                            h.child(
+                                                div()
+                                                    .id("view-all-sets")
+                                                    .text_size(px(13.0))
+                                                    .text_color(Theme::text_secondary())
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.text_color(Theme::text_primary()))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.navigate_to(
+                                                            NavTab::Playlists,
+                                                            None,
+                                                            true,
+                                                        );
+                                                        cx.notify();
+                                                    }))
+                                                    .child("View all sets"),
+                                            )
+                                        }),
+                                )
+                                .child(self.render_playlist_grid(&slice, cx)),
+                        )
+                    })
+                    .when(show_stream, |el| {
+                        let heading = match self.discover_tab {
+                            DiscoverTab::Charts => CHART_GENRES[self.chart_genre_idx].label,
+                            _ => {
+                                if self.auth.authenticated {
+                                    "Fresh in your stream"
+                                } else {
+                                    "Top charts"
+                                }
+                            }
+                        };
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(12.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(20.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Theme::text_primary())
+                                                .child(heading),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .text_color(Theme::text_muted())
+                                                .child(format!("{} tracks", stream_tracks.len())),
+                                        ),
+                                )
+                                .child(if self.loading_discover && stream_tracks.is_empty() {
+                                    skeleton_stream_rows(6).into_any_element()
+                                } else if stream_tracks.is_empty() {
+                                    self.render_empty_card(
+                                        "No tracks loaded",
+                                        "Check your internet connection or click Refresh in the top bar.",
+                                    )
+                                    .into_any_element()
+                                } else {
+                                    self.render_stream_rows("discover", &stream_tracks, cx)
+                                        .into_any_element()
+                                })
+                                .when(has_more, |c| {
+                                    c.child(
+                                        div().pt(px(6.0)).flex().justify_center().child(
+                                            obsidian_btn(
+                                                "discover-load-more",
+                                                if self.loading_more_discover {
+                                                    "Loading..."
+                                                } else {
+                                                    "Load more"
+                                                },
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if is_charts {
+                                                    this.refresh_charts(true);
+                                                } else {
+                                                    this.load_more_stream();
+                                                }
+                                                cx.notify();
+                                            })),
+                                        ),
                                     )
                                 }),
                         )
-                        .child(self.render_playlist_grid(&slice, cx)),
-                )
-            })
-            .when(show_stream, |el| {
-                let heading = match self.discover_tab {
-                    DiscoverTab::Charts => CHART_GENRES[self.chart_genre_idx].label,
-                    _ => {
-                        if self.auth.authenticated {
-                            "Fresh in your stream"
-                        } else {
-                            "Top charts"
-                        }
-                    }
-                };
-                el.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_size(px(20.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(Theme::text_primary())
-                                        .child(heading),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .text_color(Theme::text_muted())
-                                        .child(format!("{} tracks", stream_tracks.len())),
-                                ),
+                    });
+
+                match discover_transition {
+                    Some(tr) => tab_body
+                        .with_animation(
+                            ("discover-tab-transition", tr.generation),
+                            Animation::new(DISCOVER_TRANSITION_DURATION)
+                                .with_easing(ease_out_quint()),
+                            move |el, delta| {
+                                let alpha = (delta * 1.2).clamp(0.0, 1.0);
+                                let offset_x = (1.0 - delta) * 18.0 * tr.dir;
+                                el.opacity(alpha).left(px(offset_x))
+                            },
                         )
-                        .child(if self.loading_discover && stream_tracks.is_empty() {
-                            skeleton_stream_rows(6).into_any_element()
-                        } else if stream_tracks.is_empty() {
-                            self.render_empty_card(
-                                "No tracks loaded",
-                                "Check your internet connection or click Refresh in the top bar.",
-                            )
-                            .into_any_element()
-                        } else {
-                            self.render_stream_rows("discover", &stream_tracks, cx)
-                                .into_any_element()
-                        })
-                        .when(has_more, |c| {
-                            c.child(
-                                div().pt(px(6.0)).flex().justify_center().child(
-                                    obsidian_btn(
-                                        "discover-load-more",
-                                        if self.loading_more_discover {
-                                            "Loading..."
-                                        } else {
-                                            "Load more"
-                                        },
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if is_charts {
-                                            this.refresh_charts(true);
-                                        } else {
-                                            this.load_more_stream();
-                                        }
-                                        cx.notify();
-                                    })),
-                                ),
-                            )
-                        }),
-                )
+                        .into_any_element(),
+                    None => tab_body.into_any_element(),
+                }
             })
     }
 
