@@ -3,12 +3,13 @@ use crate::oauth;
 use crate::theme::Theme;
 use crate::ui::app_view::{ActiveInput, SoundrustApp, TRACK_WAVE_BARS};
 use crate::ui::components::{
-    artist_avatar, cover_art, danger_btn, filter_pill, hairline_h, mirrored_waveform_with_markers,
+    artist_avatar, cover_art, danger_btn, filter_pill, hairline_h, mirrored_waveform_enhanced,
     obsidian_btn, obsidian_icon_btn, obsidian_slab, obsidian_well, play_orb, primary_cta_btn,
     skeleton_stream_rows, specular_meniscus, toggle_action_btn, verified_mark,
 };
 use gpui::{
-    Context, FontWeight, IntoElement, ParentElement, SharedString, Styled, div, prelude::*, px,
+    Context, FontWeight, IntoElement, ObjectFit, ParentElement, SharedString, Styled, div, img,
+    linear_color_stop, linear_gradient, prelude::*, px, rgba,
 };
 use std::rc::Rc;
 
@@ -99,12 +100,69 @@ impl SoundrustApp {
         let related = self.track_related.clone();
         let has_more_comments = self.track_comments_next.is_some();
 
+        let tp_drag_target = crate::ui::app_view::WaveformSeekTarget {
+            track: track.clone(),
+            list: Rc::from([track.clone()]),
+            index: 0,
+        };
+        let tp_wf_opts = self.waveform_opts(
+            "track-page-wf",
+            dur,
+            is_active && self.player.status == PlaybackStatus::Loading,
+            true,
+            Some(tp_drag_target),
+            cx,
+        );
+        let hovered_comment = self
+            .waveform_hover
+            .as_ref()
+            .filter(|(id, _)| id.as_ref() == "track-page-wf")
+            .and_then(|(_, ratio)| {
+                let target_ms = (*ratio as f64 * dur_ms as f64) as i64;
+                let threshold_ms = ((dur_ms as f64 * 0.045) as i64).max(4000);
+                self.track_comments
+                    .iter()
+                    .filter_map(|c| {
+                        let dist = (c.timestamp_ms as i64 - target_ms).abs();
+                        (dist <= threshold_ms).then_some((dist, c))
+                    })
+                    .min_by_key(|(dist, _)| *dist)
+                    .map(|(_, c)| (*ratio, c.clone()))
+            });
+        let hovered_comment_av = hovered_comment.as_ref().and_then(|(_, c)| {
+            self.artwork_by_url(c.user.avatar_url.clone())
+                .map(|a| a.image)
+        });
+
+        let hero_bg_art = art.clone();
         let hero = obsidian_slab()
             .flex()
             .flex_col()
+            .when_some(hero_bg_art, |el, bg_img| {
+                el.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .opacity(0.18)
+                        .child(
+                            img(bg_img)
+                                .size_full()
+                                .object_fit(ObjectFit::Cover),
+                        ),
+                )
+            })
+            .child(self.render_ambient_wash(0.28, 0.16))
+            .child(
+                div().absolute().inset_0().bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(rgba(0x09090d44), 0.0),
+                    linear_color_stop(rgba(0x0f0f14e8), 1.0),
+                )),
+            )
             .child(specular_meniscus(rim, 18.0))
             .child(
                 div()
+                    .relative()
                     .p(px(24.0))
                     .flex()
                     .items_stretch()
@@ -203,15 +261,90 @@ impl SoundrustApp {
                                             ),
                                     ),
                             )
-                            .child(mirrored_waveform_with_markers(
-                                "track-page-wf",
-                                samples,
-                                progress,
-                                68.0,
-                                2.0,
-                                &marker_ratios,
-                                Some(seek_cb),
-                            ))
+                            .child(
+                                div()
+                                    .relative()
+                                    .w_full()
+                                    .when_some(hovered_comment, |el, (ratio, comment)| {
+                                        let pct = ratio.clamp(0.14, 0.86);
+                                        let ts = format_seconds(comment.timestamp_ms as f64 / 1000.0);
+                                        el.child(
+                                            div()
+                                                .absolute()
+                                                .top(px(-54.0))
+                                                .left(gpui::relative(pct))
+                                                .ml(px(-125.0))
+                                                .w(px(250.0))
+                                                .px(px(10.0))
+                                                .py(px(7.0))
+                                                .rounded(px(10.0))
+                                                .bg(rgba(0x0c0c12f2))
+                                                .border_1()
+                                                .border_color(Theme::hairline_prism())
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .child(artist_avatar(
+                                                    hovered_comment_av.clone(),
+                                                    comment.user.id,
+                                                    &comment.user.username,
+                                                    26.0,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(1.0))
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .gap(px(6.0))
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(11.0))
+                                                                        .font_weight(
+                                                                            FontWeight::SEMIBOLD,
+                                                                        )
+                                                                        .text_color(rim)
+                                                                        .truncate()
+                                                                        .child(
+                                                                            comment.user.username,
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(10.5))
+                                                                        .text_color(
+                                                                            Theme::text_muted(),
+                                                                        )
+                                                                        .child(ts),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.5))
+                                                                .text_color(Theme::text_primary())
+                                                                .truncate()
+                                                                .child(comment.body),
+                                                        ),
+                                                ),
+                                        )
+                                    })
+                                    .child(mirrored_waveform_enhanced(
+                                        "track-page-wf",
+                                        samples,
+                                        progress,
+                                        68.0,
+                                        2.0,
+                                        &marker_ratios,
+                                        Some(seek_cb),
+                                        tp_wf_opts,
+                                    )),
+                            )
                             .child(
                                 div()
                                     .flex()

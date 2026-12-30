@@ -179,13 +179,22 @@ pub fn build_ambient_glow(color: Hsla, size_px: u32, peak_alpha: f32, power: f32
     let (r, g, b) = hsla_to_rgb_u8(color);
     let mut img = ImageBuffer::<Rgba<u8>, Vec<u8>>::new(size_px, size_px);
     let center = (size_px as f32 - 1.0) * 0.5;
-    let inv_r = 1.0 / center.max(1.0);
+    let margin = 4.0_f32;
+    let inv_r = 1.0 / (center - margin).max(1.0);
     for (x, y, pixel) in img.enumerate_pixels_mut() {
         let dx = (x as f32 - center) * inv_r;
         let dy = (y as f32 - center) * inv_r;
-        let dist = (dx * dx + dy * dy).sqrt().min(1.0);
-        let alpha = ((1.0 - dist).powf(power) * peak_alpha * 255.0).round() as u8;
-        *pixel = Rgba([b, g, r, alpha]);
+        let dist = (dx * dx + dy * dy).sqrt();
+        if dist >= 1.0 {
+            *pixel = Rgba([0, 0, 0, 0]);
+        } else {
+            let alpha = ((1.0 - dist).powf(power) * peak_alpha * 255.0).round() as u8;
+            *pixel = if alpha == 0 {
+                Rgba([0, 0, 0, 0])
+            } else {
+                Rgba([b, g, r, alpha])
+            };
+        }
     }
     Arc::new(RenderImage::new(vec![Frame::new(img)]))
 }
@@ -213,6 +222,22 @@ pub fn derive_palette_from_accent(accent: Hsla) -> [Hsla; 3] {
     c2.l = (c2.l * 0.68).clamp(0.20, 0.40);
 
     [c0, c1, c2]
+}
+
+pub fn lerp_hsla(from: Hsla, to: Hsla, t: f32) -> Hsla {
+    let t = t.clamp(0.0, 1.0);
+    let mut dh = to.h - from.h;
+    if dh > 0.5 {
+        dh -= 1.0;
+    } else if dh < -0.5 {
+        dh += 1.0;
+    }
+    Hsla {
+        h: (from.h + dh * t).rem_euclid(1.0),
+        s: from.s + (to.s - from.s) * t,
+        l: from.l + (to.l - from.l) * t,
+        a: from.a + (to.a - from.a) * t,
+    }
 }
 
 fn hsla_to_rgb_u8(c: Hsla) -> (u8, u8, u8) {

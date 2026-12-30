@@ -279,6 +279,7 @@ pub const ICON_ARROW_RIGHT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg"
 pub const ICON_EXTERNAL: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17L17 7"/><path d="M9 7h8v8"/></svg>"##;
 pub const ICON_EXPAND: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M9 21H3v-6"/><path d="M21 3l-7 7"/><path d="M3 21l7-7"/></svg>"##;
 pub const ICON_CHEVRON_DOWN: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>"##;
+pub const ICON_LYRICS: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6.5h13"/><path d="M4 12h16"/><path d="M4 17.5h9"/></svg>"##;
 
 fn build_radial_glow(
     size_px: u32,
@@ -290,14 +291,24 @@ fn build_radial_glow(
 ) -> Arc<RenderImage> {
     let mut img = ImageBuffer::<Rgba<u8>, Vec<u8>>::new(size_px, size_px);
     let center = (size_px as f32 - 1.0) * 0.5;
-    let inv_r = 1.0 / center;
+    let margin = 6.0_f32;
+    let radius = (center - margin).max(1.0);
+    let inv_r = 1.0 / radius;
     for (x, y, pixel) in img.enumerate_pixels_mut() {
         let dx = (x as f32 - center) * inv_r;
         let dy = (y as f32 - center) * inv_r;
-        let dist = (dx * dx + dy * dy).sqrt().min(1.0);
-        let alpha = ((1.0 - dist).powf(power) * peak_alpha * 255.0).round() as u8;
-        // RenderImage expects BGRA byte order.
-        *pixel = Rgba([b, g, r, alpha]);
+        let dist = (dx * dx + dy * dy).sqrt();
+        if dist >= 1.0 {
+            *pixel = Rgba([0, 0, 0, 0]);
+        } else {
+            let alpha = ((1.0 - dist).powf(power) * peak_alpha * 255.0).round() as u8;
+            // RenderImage expects BGRA byte order.
+            *pixel = if alpha == 0 {
+                Rgba([0, 0, 0, 0])
+            } else {
+                Rgba([b, g, r, alpha])
+            };
+        }
     }
     Arc::new(RenderImage::new(vec![Frame::new(img)]))
 }
@@ -343,10 +354,14 @@ pub fn spotlight_card(
                         if let Some(pos) = pointer_pos {
                             let r = px(180.0);
                             let img_bounds = Bounds::centered_at(pos, size(r * 2.0, r * 2.0));
+                            let safe_bounds = Bounds::new(
+                                point(img_bounds.origin.x + px(3.0), img_bounds.origin.y + px(3.0)),
+                                size(img_bounds.size.width - px(6.0), img_bounds.size.height - px(6.0)),
+                            );
                             let _ = window.paint_image(
-                                bounds,
+                                bounds.intersect(&safe_bounds),
                                 img_bounds,
-                                Corners::all(px(radius_px)),
+                                Corners::all(px(0.0)),
                                 border_glow.clone(),
                                 0,
                                 false,
@@ -380,10 +395,20 @@ pub fn spotlight_card(
                                     let r = px(210.0);
                                     let img_bounds =
                                         Bounds::centered_at(pos, size(r * 2.0, r * 2.0));
+                                    let safe_bounds = Bounds::new(
+                                        point(
+                                            img_bounds.origin.x + px(3.0),
+                                            img_bounds.origin.y + px(3.0),
+                                        ),
+                                        size(
+                                            img_bounds.size.width - px(6.0),
+                                            img_bounds.size.height - px(6.0),
+                                        ),
+                                    );
                                     let _ = window.paint_image(
-                                        bounds,
+                                        bounds.intersect(&safe_bounds),
                                         img_bounds,
-                                        Corners::all(px(inner_radius)),
+                                        Corners::all(px(0.0)),
                                         surface_glow.clone(),
                                         0,
                                         false,
@@ -727,6 +752,20 @@ pub fn obsidian_switch(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
         )
 }
 
+pub type HoverCallback = Rc<dyn Fn(Option<f32>, &mut Window, &mut App)>;
+pub type DragStartCallback = Rc<dyn Fn(Bounds<Pixels>, f32, &mut Window, &mut App)>;
+
+#[derive(Clone, Default)]
+pub struct WaveformVisualOptions {
+    pub hover_ratio: Option<f32>,
+    pub drag_ratio: Option<f32>,
+    pub loading_phase: Option<f32>,
+    pub duration_sec: f64,
+    pub show_tooltip: bool,
+    pub on_hover: Option<HoverCallback>,
+    pub on_drag_start: Option<DragStartCallback>,
+}
+
 pub fn mirrored_waveform(
     id_prefix: impl Into<SharedString>,
     samples: Arc<[f32]>,
@@ -735,10 +774,20 @@ pub fn mirrored_waveform(
     gap_px: f32,
     on_seek: Option<SeekCallback>,
 ) -> Div {
-    mirrored_waveform_with_markers(id_prefix, samples, progress, height_px, gap_px, &[], on_seek)
+    mirrored_waveform_enhanced(
+        id_prefix,
+        samples,
+        progress,
+        height_px,
+        gap_px,
+        &[],
+        on_seek,
+        WaveformVisualOptions::default(),
+    )
 }
 
-pub fn mirrored_waveform_with_markers(
+#[allow(clippy::too_many_arguments)]
+pub fn mirrored_waveform_enhanced(
     id_prefix: impl Into<SharedString>,
     samples: Arc<[f32]>,
     progress: f32,
@@ -746,16 +795,21 @@ pub fn mirrored_waveform_with_markers(
     gap_px: f32,
     marker_ratios: &[f32],
     on_seek: Option<SeekCallback>,
+    opts: WaveformVisualOptions,
 ) -> Div {
     let prefix = id_prefix.into();
     let total = samples.len().max(1);
-    let clamped = progress.clamp(0.0, 1.0);
+    let display_progress = opts.drag_ratio.unwrap_or(progress).clamp(0.0, 1.0);
+    let hover_ratio = opts.drag_ratio.or(opts.hover_ratio).map(|r| r.clamp(0.0, 1.0));
+    let loading_phase = opts.loading_phase;
     let upper_max = (height_px * 0.66 - 1.0).max(4.0);
     let lower_max = (height_px * 0.30 - 1.0).max(2.0);
     let reflect_played = Theme::with_alpha(Theme::sc_orange(), 0.34);
     let unplayed = Theme::wave_unplayed();
     let unplayed_reflect = Theme::wave_unplayed_reflect();
     let marker_color = Theme::sc_orange_bright();
+    let hover_line_color = Theme::with_alpha(Theme::text_primary(), 0.72);
+    let hover_bar_tint = Theme::with_alpha(Theme::text_primary(), 0.20);
     let orange_grad = linear_gradient(
         180.0,
         linear_color_stop(Theme::sc_orange_bright(), 0.0),
@@ -777,6 +831,7 @@ pub fn mirrored_waveform_with_markers(
 
     let bounds_cell = Rc::new(Cell::new(Bounds::default()));
     let bounds_for_paint = bounds_cell.clone();
+    let bounds_for_move = bounds_cell.clone();
 
     let upper_radii = Corners {
         top_left: px(1.0),
@@ -818,7 +873,8 @@ pub fn mirrored_waveform_with_markers(
             let origin_y = f32::from(bounds.origin.y);
             let upper_bottom = origin_y + upper_max + 1.0;
             let lower_top = upper_bottom + 1.5;
-            let played_cursor = clamped * total as f32;
+            let played_cursor = display_progress * total as f32;
+            let hover_cursor = hover_ratio.map(|r| r * total as f32);
 
             for (i, &amp) in samples.iter().enumerate() {
                 let x = origin_x + i as f32 * step;
@@ -828,14 +884,14 @@ pub fn mirrored_waveform_with_markers(
                 let up_y = upper_bottom - up_h;
 
                 if marker_bins.get(i).copied().unwrap_or(false) {
-                    let dot_x = x + (bar_w - 3.0) * 0.5;
-                    let dot_y = up_y - 5.0;
+                    let dot_x = x + (bar_w - 3.5) * 0.5;
+                    let dot_y = up_y - 5.5;
                     window.paint_quad(
                         fill(
-                            Bounds::new(point(px(dot_x), px(dot_y)), size(px(3.0), px(3.0))),
+                            Bounds::new(point(px(dot_x), px(dot_y)), size(px(3.5), px(3.5))),
                             marker_color,
                         )
-                        .corner_radii(Corners::all(px(1.5))),
+                        .corner_radii(Corners::all(px(1.75))),
                     );
                 }
 
@@ -853,6 +909,27 @@ pub fn mirrored_waveform_with_markers(
                     window.paint_quad(
                         fill(fill_bounds, orange_grad).corner_radii(upper_partial_radii),
                     );
+                }
+
+                if let Some(hc) = hover_cursor
+                    && i as f32 >= played_cursor
+                    && (i as f32) < hc
+                {
+                    window.paint_quad(fill(up_bounds, hover_bar_tint).corner_radii(upper_radii));
+                }
+
+                if let Some(lp) = loading_phase {
+                    let frac = i as f32 / total as f32;
+                    let head = (lp * 0.65).rem_euclid(1.4) - 0.2;
+                    let dist = (frac - head).abs();
+                    if dist < 0.22 {
+                        let shimmer = (1.0 - dist / 0.22).powf(2.0) * 0.58;
+                        let shimmer_color =
+                            Theme::with_alpha(Theme::sc_orange_bright(), shimmer);
+                        window.paint_quad(
+                            fill(up_bounds, shimmer_color).corner_radii(upper_radii),
+                        );
+                    }
                 }
 
                 let low_bounds =
@@ -878,16 +955,74 @@ pub fn mirrored_waveform_with_markers(
                     );
                 }
             }
+
+            if let Some(hr) = hover_ratio {
+                let hx = origin_x + (hr * width_f).clamp(0.0, (width_f - 1.5).max(0.0));
+                let line_bounds =
+                    Bounds::new(point(px(hx), px(origin_y)), size(px(1.5), px(height_px)));
+                window.paint_quad(
+                    fill(line_bounds, hover_line_color).corner_radii(Corners::all(px(1.0))),
+                );
+            }
         },
     )
     .size_full();
 
-    div().w_full().h(px(height_px)).child(
+    let tooltip = if opts.show_tooltip && opts.duration_sec > 0.0 {
+        hover_ratio.map(|hr| {
+            let secs = (hr as f64 * opts.duration_sec).clamp(0.0, opts.duration_sec);
+            let label = crate::models::format_seconds(secs);
+            let pct = hr.clamp(0.06, 0.94);
+            div()
+                .absolute()
+                .top(px(-24.0))
+                .left(gpui::relative(pct))
+                .ml(px(-20.0))
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(5.0))
+                .bg(gpui::rgba(0x0c0c12f0))
+                .border_1()
+                .border_color(Theme::hairline_prism())
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(Theme::text_primary())
+                .child(label)
+        })
+    } else {
+        None
+    };
+
+    let on_hover = opts.on_hover;
+    let on_hover_exit = on_hover.clone();
+    let on_drag_start = opts.on_drag_start;
+    let seek_for_click = on_seek;
+
+    div().relative().w_full().h(px(height_px)).child(
         div()
             .id(prefix)
             .size_full()
-            .when(on_seek.is_some(), |el| el.cursor_pointer())
-            .when_some(on_seek, |el, seek| {
+            .when(seek_for_click.is_some(), |el| el.cursor_pointer())
+            .when_some(on_hover, |el, hover_cb| {
+                el.on_mouse_move(move |event, window, cx| {
+                    let bounds = bounds_for_move.get();
+                    let w = f32::from(bounds.size.width);
+                    if w > 0.0 {
+                        let ratio =
+                            ((f32::from(event.position.x) - f32::from(bounds.origin.x)) / w)
+                                .clamp(0.0, 1.0);
+                        hover_cb(Some(ratio), window, cx);
+                    }
+                })
+            })
+            .when_some(on_hover_exit, |el, hover_cb| {
+                el.on_hover(move |hovered, window, cx| {
+                    if !*hovered {
+                        hover_cb(None, window, cx);
+                    }
+                })
+            })
+            .when_some(seek_for_click, |el, seek| {
                 el.on_mouse_down(MouseButton::Left, move |event, window, cx| {
                     let bounds = bounds_cell.get();
                     let w = f32::from(bounds.size.width);
@@ -895,19 +1030,30 @@ pub fn mirrored_waveform_with_markers(
                         let ratio =
                             ((f32::from(event.position.x) - f32::from(bounds.origin.x)) / w)
                                 .clamp(0.0, 1.0);
-                        seek(ratio, window, cx);
+                        if let Some(drag_cb) = &on_drag_start {
+                            drag_cb(bounds, ratio, window, cx);
+                        } else {
+                            seek(ratio, window, cx);
+                        }
                     }
                 })
             })
             .child(wf_canvas),
     )
+    .when_some(tooltip, |el, tip| el.child(tip))
 }
 
-pub fn eq_bars(is_playing: bool) -> Div {
-    let heights = if is_playing {
-        [7.0f32, 13.0, 9.0]
-    } else {
+pub fn eq_bars_animated(is_playing: bool, phase: f32, animated: bool) -> Div {
+    let heights = if !is_playing {
         [4.0f32, 4.0, 4.0]
+    } else if animated {
+        [
+            4.5 + 8.5 * ((phase * 5.2).sin() * 0.5 + 0.5),
+            4.0 + 10.0 * ((phase * 6.7 + 1.4).sin() * 0.5 + 0.5),
+            4.5 + 8.5 * ((phase * 4.8 + 2.7).sin() * 0.5 + 0.5),
+        ]
+    } else {
+        [7.0f32, 13.0, 9.0]
     };
     div()
         .w(px(16.0))

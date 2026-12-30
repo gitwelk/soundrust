@@ -80,7 +80,7 @@ impl SoundrustApp {
         }
 
         let [t0, t1, t2] = self.ensure_ambient_glow_textures();
-        let primary_color = self.ambient_palette[0];
+        let primary_color = self.display_palette[0];
         let phase = self.now_playing_opened_at.elapsed().as_secs_f32();
         let pulse = if is_playing {
             0.94 + 0.10 * (phase * 0.55).sin()
@@ -125,8 +125,12 @@ impl SoundrustApp {
                             let diam = base * r_frac * pulse;
                             let center = point(px(ox + w * cx_frac), px(oy + h * cy_frac));
                             let orb_bounds = Bounds::centered_at(center, size(px(diam), px(diam)));
+                            let safe_bounds = Bounds::new(
+                                point(orb_bounds.origin.x + px(3.0), orb_bounds.origin.y + px(3.0)),
+                                size(orb_bounds.size.width - px(6.0), orb_bounds.size.height - px(6.0)),
+                            );
                             let _ = window.paint_image(
-                                bounds,
+                                bounds.intersect(&safe_bounds),
                                 orb_bounds,
                                 Corners::all(px(0.0)),
                                 tex,
