@@ -8122,6 +8122,16 @@ impl Render for SoundrustApp {
             (None, None)
         };
 
+        let content = self.render_content(cx).into_any_element();
+        let inspector_panel = self.render_inspector(cx).into_any_element();
+        let nav_gen = self.nav_transition_gen;
+        let nav_dir = self.nav_transition_dir;
+        const INSPECTOR_WIDTH: f32 = 316.0;
+        const INSPECTOR_HAIRLINE_WIDTH: f32 = 1.0;
+        const INSPECTOR_TOTAL_WIDTH: f32 = INSPECTOR_WIDTH + INSPECTOR_HAIRLINE_WIDTH;
+        let drawer_spring = SpringConfig::new(420.0, 41.0, 1.0);
+        let drawer_target = if inspector_open { 1.0_f32 } else { 0.0_f32 };
+
         let root = div()
             .id("soundrust-root")
             .track_focus(&self.focus_handle)
@@ -8164,54 +8174,96 @@ impl Render for SoundrustApp {
                             .child(hairline_h())
                             .child(
                                 div()
+                                    .id("workspace-body")
                                     .flex_1()
                                     .min_h_0()
                                     .flex()
-                                    .child(
-                                        div()
-                                            .id("content-scroll")
-                                            .relative()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .min_h_0()
-                                            .overflow_y_scroll()
-                                            .px(px(28.0))
-                                            .pt(px(24.0))
-                                            .pb(px(124.0))
-                                            .child({
-                                                let nav_gen = self.nav_transition_gen;
-                                                let nav_dir = self.nav_transition_dir;
-                                                let content_wrap = div()
-                                                    .relative()
-                                                    .w_full()
-                                                    .max_w(px(1100.0))
-                                                    .mx_auto()
-                                                    .child(self.render_content(cx));
-                                                if nav_gen > 0 {
-                                                    content_wrap
-                                                        .with_animation(
-                                                            ("content-tab-transition", nav_gen),
-                                                            Animation::new(Duration::from_millis(
-                                                                240,
-                                                            ))
+                                    .with_spring(
+                                        "inspector-drawer-progress",
+                                        SpringAnimation::new(drawer_spring)
+                                            .to(drawer_target)
+                                            .with_epsilon(0.001),
+                                        move |el, raw_p| {
+                                            let p = raw_p.clamp(0.0, 1.0);
+                                            let content_pad_x = 32.0 - 4.0 * p;
+                                            let content_max_w = 1240.0 - 140.0 * p;
+                                            let content_wrap = div()
+                                                .relative()
+                                                .w_full()
+                                                .max_w(px(content_max_w))
+                                                .mx_auto()
+                                                .child(content);
+                                            let content_el = if nav_gen > 0 {
+                                                content_wrap
+                                                    .with_animation(
+                                                        ("content-tab-transition", nav_gen),
+                                                        Animation::new(Duration::from_millis(240))
                                                             .with_easing(ease_out_quint()),
-                                                            move |el, delta| {
-                                                                let alpha =
-                                                                    (delta * 1.15).clamp(0.0, 1.0);
-                                                                let offset_y =
-                                                                    (1.0 - delta) * 14.0 * nav_dir;
-                                                                el.opacity(alpha).top(px(offset_y))
-                                                            },
-                                                        )
-                                                        .into_any_element()
-                                                } else {
-                                                    content_wrap.into_any_element()
-                                                }
-                                            }),
-                                    )
-                                    .when(inspector_open, |el| {
-                                        el.child(hairline_v()).child(self.render_inspector(cx))
-                                    }),
+                                                        move |el, delta| {
+                                                            let alpha =
+                                                                (delta * 1.15).clamp(0.0, 1.0);
+                                                            let offset_y =
+                                                                (1.0 - delta) * 14.0 * nav_dir;
+                                                            el.opacity(alpha).top(px(offset_y))
+                                                        },
+                                                    )
+                                                    .into_any_element()
+                                            } else {
+                                                content_wrap.into_any_element()
+                                            };
+
+                                            let row = el.child(
+                                                div()
+                                                    .id("content-scroll")
+                                                    .relative()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .min_h_0()
+                                                    .overflow_y_scroll()
+                                                    .px(px(content_pad_x))
+                                                    .pt(px(24.0))
+                                                    .pb(px(124.0))
+                                                    .child(content_el),
+                                            );
+
+                                            if p <= 0.001 {
+                                                return row;
+                                            }
+
+                                            let drawer_width = INSPECTOR_TOTAL_WIDTH * p;
+                                            let hairline_alpha = (p * 4.0).clamp(0.0, 1.0);
+                                            let content_alpha = ((p - 0.12) / 0.88).clamp(0.0, 1.0);
+                                            let slide_x = (1.0 - p) * 24.0;
+
+                                            row.child(
+                                                div()
+                                                    .w(px(drawer_width))
+                                                    .h_full()
+                                                    .flex_shrink_0()
+                                                    .overflow_hidden()
+                                                    .bg(Theme::bg_rail())
+                                                    .flex()
+                                                    .child(hairline_v().opacity(hairline_alpha))
+                                                    .child(
+                                                        div()
+                                                            .relative()
+                                                            .w(px(INSPECTOR_WIDTH))
+                                                            .h_full()
+                                                            .flex_shrink_0()
+                                                            .overflow_hidden()
+                                                            .child(
+                                                                div()
+                                                                    .relative()
+                                                                    .left(px(slide_x))
+                                                                    .w(px(INSPECTOR_WIDTH))
+                                                                    .h_full()
+                                                                    .opacity(content_alpha)
+                                                                    .child(inspector_panel),
+                                                            ),
+                                                    ),
+                                            )
+                                        },
+                                    ),
                             ),
                     ),
             )
