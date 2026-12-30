@@ -9,7 +9,8 @@ mod theme;
 mod ui;
 
 use gpui::{
-    App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
+    App, Bounds, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions, prelude::*, px,
+    size,
 };
 use std::sync::Arc;
 use ui::SoundrustApp;
@@ -31,6 +32,7 @@ fn main() {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(980.0), px(640.0))),
+                window_decorations: cfg!(target_os = "linux").then_some(WindowDecorations::Client),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Soundrust".into()),
                     appears_transparent: true,
