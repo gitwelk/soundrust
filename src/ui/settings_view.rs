@@ -1258,9 +1258,15 @@ impl SoundrustApp {
         let _ = save_config(&self.config);
     }
 
+    pub(crate) fn set_find_non_drm_alternative(&mut self, enabled: bool) {
+        self.config.find_non_drm_alternative = enabled;
+        let _ = save_config(&self.config);
+    }
+
     fn render_app_settings(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let close_to_tray = self.config.close_to_tray;
         let collapse_queue_on_start = self.config.collapse_queue_on_start;
+        let find_non_drm_alternative = self.config.find_non_drm_alternative;
 
         div()
             .w_full()
@@ -1445,6 +1451,72 @@ impl SoundrustApp {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             let next = !this.config.collapse_queue_on_start;
                                             this.set_collapse_queue_on_start(next);
+                                            cx.notify();
+                                        })),
+                                    ),
+                            ),
+                    )
+                    .child(hairline_h())
+                    .child(
+                        div()
+                            .px(px(20.0))
+                            .py(px(18.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(16.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(14.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Theme::text_primary())
+                                            .child("Find non-DRM alternative"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .text_color(Theme::text_secondary())
+                                            .child(
+                                                "When a track requires DRM, search SoundCloud for a matching playable version and notify when substituted.",
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if find_non_drm_alternative {
+                                                Theme::text_primary()
+                                            } else {
+                                                Theme::text_muted()
+                                            })
+                                            .child(if find_non_drm_alternative {
+                                                "On"
+                                            } else {
+                                                "Off"
+                                            }),
+                                    )
+                                    .child(
+                                        obsidian_switch(
+                                            "app-non-drm-fallback-switch",
+                                            find_non_drm_alternative,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let next = !this.config.find_non_drm_alternative;
+                                            this.set_find_non_drm_alternative(next);
                                             cx.notify();
                                         })),
                                     ),

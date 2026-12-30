@@ -19,6 +19,12 @@ const API_OFFICIAL: &str = "https://api.soundcloud.com";
 const DEFAULT_UA: &str =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+#[derive(Debug, Clone)]
+pub enum StreamResolution {
+    Direct { url: String },
+    Alternative { url: String, track: Track },
+}
+
 #[derive(Clone)]
 pub struct SoundCloudClient {
     http: reqwest::Client,
@@ -2011,8 +2017,13 @@ impl SoundCloudClient {
         }
 
         let cid = self.ensure_client_id().await?;
-        let chosen = pick_best_transcoding(&track.transcodings)
-            .ok_or_else(|| anyhow!("No playable stream transcoding found for this track"))?;
+        let chosen = pick_best_transcoding(&track.transcodings).ok_or_else(|| {
+            if track.is_drm_only() {
+                anyhow!("This track is DRM-protected and cannot be played directly")
+            } else {
+                anyhow!("No playable stream transcoding found for this track")
+            }
+        })?;
 
         let mut url = ensure_query_param(&chosen.url, "client_id", &cid);
         if let Some(auth) = track.track_authorization.as_deref() {
@@ -2024,6 +2035,305 @@ impl SoundCloudClient {
             .and_then(Value::as_str)
             .map(String::from)
             .ok_or_else(|| anyhow!("Stream endpoint did not return a playable URL"))
+    }
+
+    pub async fn resolve_playable_stream(
+        &self,
+        track: &Track,
+        allow_non_drm_fallback: bool,
+    ) -> Result<StreamResolution> {
+        if allow_non_drm_fallback
+            && track.is_drm_restricted()
+            && let Ok(Some((alt_track, alt_url))) = self.find_non_drm_alternative(track).await
+        {
+            return Ok(StreamResolution::Alternative {
+                url: alt_url,
+                track: alt_track,
+            });
+        }
+
+        match self.resolve_stream_url(track).await {
+            Ok(url) => Ok(StreamResolution::Direct { url }),
+            Err(err) => {
+                if allow_non_drm_fallback
+                    && track.is_drm_only()
+                {
+                    Err(anyhow!(
+                        "This track is DRM-protected and no non-DRM version was found"
+                    ))
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    async fn find_non_drm_alternative(&self, track: &Track) -> Result<Option<(Track, String)>> {
+        let queries = build_alt_search_queries(track);
+        if queries.is_empty() {
+            return Ok(None);
+        }
+
+        let mut seen = HashSet::new();
+        let mut candidates: Vec<(i32, Track)> = Vec::new();
+        for query in queries {
+            let Ok(page) = self.search_tracks_page(&query, None, 20).await else {
+                continue;
+            };
+            for candidate in page.items {
+                if !seen.insert(candidate.id) {
+                    continue;
+                }
+                if let Some(score) = score_non_drm_candidate(track, &candidate) {
+                    candidates.push((score, candidate));
+                }
+            }
+            if candidates.iter().any(|(score, _)| *score >= 160) {
+                break;
+            }
+        }
+
+        candidates.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.playback_count.cmp(&a.1.playback_count))
+        });
+
+        for (_, candidate) in candidates.into_iter().take(5) {
+            if let Ok(url) = self.resolve_stream_url(&candidate).await {
+                return Ok(Some((candidate, url)));
+            }
+        }
+
+        Ok(None)
+    }
+}
+
+fn strip_title_noise(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    let mut bracket_depth = 0usize;
+    let mut paren_buf = String::new();
+    let mut opener = '\0';
+
+    for ch in title.chars() {
+        if bracket_depth == 0 && (ch == '(' || ch == '[') {
+            bracket_depth = 1;
+            opener = ch;
+            paren_buf.clear();
+            continue;
+        }
+        if bracket_depth > 0 {
+            if ch == opener {
+                bracket_depth += 1;
+                paren_buf.push(ch);
+            } else if (opener == '(' && ch == ')') || (opener == '[' && ch == ']') {
+                bracket_depth -= 1;
+                if bracket_depth == 0 {
+                    let inner = paren_buf.to_ascii_lowercase();
+                    let is_noise = [
+                        "official",
+                        "audio",
+                        "video",
+                        "lyric",
+                        "visualizer",
+                        "hq",
+                        "hd",
+                        "4k",
+                        "mv",
+                        "clean",
+                        "explicit",
+                        "free download",
+                        "download",
+                        "out now",
+                    ]
+                    .iter()
+                    .any(|kw| inner.contains(kw));
+                    if !is_noise {
+                        out.push(' ');
+                        out.push(opener);
+                        out.push_str(&paren_buf);
+                        out.push(ch);
+                        out.push(' ');
+                    }
+                    paren_buf.clear();
+                } else {
+                    paren_buf.push(ch);
+                }
+            } else {
+                paren_buf.push(ch);
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+
+    if bracket_depth > 0 {
+        out.push(opener);
+        out.push_str(&paren_buf);
+    }
+
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn normalize_match_text(input: &str) -> String {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    for ch in input.chars().flat_map(char::to_lowercase) {
+        if ch.is_alphanumeric() {
+            current.push(ch);
+        } else if !current.is_empty() {
+            tokens.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens.retain(|t| !matches!(t.as_str(), "feat" | "ft" | "official" | "audio" | "video" | "lyrics" | "lyric" | "visualizer" | "hq" | "hd" | "the"));
+    tokens.join(" ")
+}
+
+fn token_set(normalized: &str) -> HashSet<&str> {
+    normalized.split_whitespace().collect()
+}
+
+fn build_alt_search_queries(track: &Track) -> Vec<String> {
+    let cleaned_title = strip_title_noise(&track.title);
+    let title = if cleaned_title.is_empty() {
+        track.title.trim().to_string()
+    } else {
+        cleaned_title
+    };
+    let artist = track.user.username.trim();
+    if title.is_empty() {
+        return Vec::new();
+    }
+
+    let norm_title = normalize_match_text(&title);
+    let norm_artist = normalize_match_text(artist);
+    let title_has_artist = !norm_artist.is_empty() && norm_title.contains(&norm_artist);
+
+    let mut queries = Vec::new();
+    if !artist.is_empty() && !title_has_artist {
+        queries.push(format!("{artist} {title}"));
+    }
+    queries.push(title);
+    queries.dedup();
+    queries
+}
+
+fn is_candidate_non_drm_playable(candidate: &Track) -> bool {
+    if !candidate.streamable || candidate.is_preview_only {
+        return false;
+    }
+    if candidate.transcodings.is_empty() {
+        return candidate.official_stream_url.is_some();
+    }
+    candidate.has_full_non_drm_transcoding()
+}
+
+fn score_non_drm_candidate(target: &Track, candidate: &Track) -> Option<i32> {
+    if candidate.id == target.id || !is_candidate_non_drm_playable(candidate) {
+        return None;
+    }
+
+    let target_title = normalize_match_text(&strip_title_noise(&target.title));
+    let cand_title = normalize_match_text(&strip_title_noise(&candidate.title));
+    if target_title.is_empty() || cand_title.is_empty() {
+        return None;
+    }
+
+    let target_tokens = token_set(&target_title);
+    let cand_tokens = token_set(&cand_title);
+    if target_tokens.is_empty() || cand_tokens.is_empty() {
+        return None;
+    }
+
+    let target_artist = normalize_match_text(&target.user.username);
+    let cand_artist = normalize_match_text(&candidate.user.username);
+    let artist_matches_user = !target_artist.is_empty()
+        && !cand_artist.is_empty()
+        && (cand_artist == target_artist
+            || cand_artist.contains(&target_artist)
+            || target_artist.contains(&cand_artist));
+    let artist_in_cand_title = !target_artist.is_empty() && cand_title.contains(&target_artist);
+    let artist_matched = artist_matches_user || artist_in_cand_title;
+
+    let overlap = target_tokens.intersection(&cand_tokens).count();
+    let target_coverage = overlap as f32 / target_tokens.len() as f32;
+    if target_coverage < 0.5 {
+        return None;
+    }
+
+    if target.duration_ms > 0 && candidate.duration_ms > 0 {
+        let diff_ms = target.duration_ms.abs_diff(candidate.duration_ms);
+        let max_allowed_diff = (target.duration_ms / 3).max(45_000);
+        if diff_ms > max_allowed_diff {
+            return None;
+        }
+    }
+
+    let mut score = (target_coverage * 80.0) as i32;
+    let union = target_tokens.union(&cand_tokens).count().max(1);
+    let jaccard = overlap as f32 / union as f32;
+    score += (jaccard * 40.0) as i32;
+
+    if cand_title == target_title {
+        score += 50;
+    } else if cand_title.contains(&target_title) {
+        score += 25;
+    }
+
+    if artist_matches_user {
+        score += 45;
+    } else if artist_in_cand_title {
+        score += 35;
+    }
+
+    let modifier_penalties = [
+        "slowed",
+        "reverb",
+        "sped",
+        "speed up",
+        "nightcore",
+        "8d",
+        "remix",
+        "cover",
+        "karaoke",
+        "instrumental",
+        "live",
+        "mashup",
+        "acapella",
+        "acoustic",
+        "pitch",
+    ];
+    let target_raw_title = target.title.to_lowercase();
+    let cand_raw_title = candidate.title.to_lowercase();
+    for kw in modifier_penalties {
+        if cand_raw_title.contains(kw) && !target_raw_title.contains(kw) {
+            score -= 55;
+        }
+    }
+
+    if target.duration_ms > 0 && candidate.duration_ms > 0 {
+        let diff_ms = target.duration_ms.abs_diff(candidate.duration_ms);
+        if diff_ms <= 5_000 {
+            score += 40;
+        } else if diff_ms <= 15_000 {
+            score += 20;
+        } else if diff_ms <= 25_000 {
+            score += 5;
+        } else {
+            score -= 20;
+        }
+    }
+
+    if !artist_matched && score < 120 {
+        return None;
+    }
+
+    if score >= 90 {
+        Some(score)
+    } else {
+        None
     }
 }
 
@@ -2096,7 +2406,10 @@ fn pick_best_transcoding(transcodings: &[Transcoding]) -> Option<&Transcoding> {
         s
     };
 
-    transcodings.iter().max_by_key(|t| score(t))
+    transcodings
+        .iter()
+        .filter(|t| !t.is_drm_protected())
+        .max_by_key(|t| score(t))
 }
 
 fn extract_track_collection(json: &Value) -> Vec<Track> {
@@ -2741,5 +3054,184 @@ mod tests {
             Some("insufficient scope".to_string())
         );
         assert_eq!(extract_error_detail(false, "   "), None);
+    }
+
+    fn make_test_transcoding(protocol: &str, mime_type: &str, snipped: bool) -> Transcoding {
+        Transcoding {
+            url: format!("https://api-v2.soundcloud.com/media/{protocol}"),
+            preset: None,
+            protocol: protocol.to_string(),
+            mime_type: mime_type.to_string(),
+            quality: Some("sq".to_string()),
+            snipped,
+        }
+    }
+
+    fn make_test_track(id: u64, title: &str, artist: &str, duration_ms: u64, transcodings: Vec<Transcoding>) -> Track {
+        let is_preview_only = !transcodings.is_empty() && transcodings.iter().all(|t| t.snipped);
+        Track {
+            id,
+            title: title.to_string(),
+            user: UserSummary {
+                id: id + 1000,
+                username: artist.to_string(),
+                full_name: None,
+                avatar_url: None,
+                permalink_url: None,
+                verified: false,
+                followers_count: 0,
+                track_count: 0,
+                city: None,
+                country_code: None,
+            },
+            duration_ms,
+            artwork_url: None,
+            waveform_url: None,
+            permalink_url: None,
+            genre: None,
+            playback_count: 1000,
+            likes_count: 10,
+            comment_count: 0,
+            reposts_count: 0,
+            description: None,
+            tag_list: None,
+            created_at: None,
+            license: None,
+            reposted_by: None,
+            transcodings,
+            track_authorization: None,
+            official_stream_url: None,
+            streamable: true,
+            is_preview_only,
+        }
+    }
+
+    #[test]
+    fn pick_best_transcoding_skips_drm_protocols() {
+        let drm_ctr = make_test_transcoding("ctr-encrypted-hls", "audio/mp4", false);
+        let drm_cbc = make_test_transcoding("cbc-encrypted-hls", "audio/mpeg", false);
+        let plain_hls = make_test_transcoding("hls", "audio/mpeg", true);
+
+        let only_drm = vec![drm_ctr.clone(), drm_cbc.clone()];
+        assert!(pick_best_transcoding(&only_drm).is_none());
+
+        let mixed = vec![drm_ctr, drm_cbc, plain_hls];
+        let picked = pick_best_transcoding(&mixed).expect("should fall back to non-DRM stream");
+        assert_eq!(picked.protocol, "hls");
+    }
+
+    #[test]
+    fn drm_track_predicates_detect_only_and_preview_restricted_tracks() {
+        let drm_only = make_test_track(
+            1,
+            "Song",
+            "Artist",
+            180_000,
+            vec![make_test_transcoding("ctr-encrypted-hls", "audio/mp4", false)],
+        );
+        assert!(drm_only.is_drm_only());
+        assert!(drm_only.is_drm_restricted());
+
+        let drm_with_preview = make_test_track(
+            2,
+            "Song",
+            "Artist",
+            180_000,
+            vec![
+                make_test_transcoding("ctr-encrypted-hls", "audio/mp4", false),
+                make_test_transcoding("hls", "audio/mpeg", true),
+            ],
+        );
+        assert!(!drm_with_preview.is_drm_only());
+        assert!(drm_with_preview.is_drm_restricted());
+
+        let plain = make_test_track(
+            3,
+            "Song",
+            "Artist",
+            180_000,
+            vec![make_test_transcoding("hls", "audio/mp4", false)],
+        );
+        assert!(!plain.is_drm_only());
+        assert!(!plain.is_drm_restricted());
+    }
+
+    #[test]
+    fn score_non_drm_candidate_prefers_matching_non_drm_reupload() {
+        let target = make_test_track(
+            10,
+            "Midnight Drive (Official Audio)",
+            "Synthwave",
+            200_000,
+            vec![make_test_transcoding("ctr-encrypted-hls", "audio/mp4", false)],
+        );
+        let good_reupload = make_test_track(
+            11,
+            "Synthwave - Midnight Drive",
+            "RandomUploader",
+            201_000,
+            vec![make_test_transcoding("hls", "audio/mp4", false)],
+        );
+        let slowed = make_test_track(
+            12,
+            "Midnight Drive (Slowed + Reverb)",
+            "Synthwave",
+            240_000,
+            vec![make_test_transcoding("hls", "audio/mp4", false)],
+        );
+        let drm_cand = make_test_track(
+            13,
+            "Midnight Drive",
+            "Synthwave",
+            200_000,
+            vec![make_test_transcoding("cbc-encrypted-hls", "audio/mpeg", false)],
+        );
+        let preview_cand = make_test_track(
+            14,
+            "Midnight Drive",
+            "Synthwave",
+            200_000,
+            vec![make_test_transcoding("hls", "audio/mpeg", true)],
+        );
+        let wrong_song = make_test_track(
+            15,
+            "Morning Coffee Jazz",
+            "Cafe",
+            200_000,
+            vec![make_test_transcoding("hls", "audio/mp4", false)],
+        );
+
+        let good_score = score_non_drm_candidate(&target, &good_reupload)
+            .expect("matching non-DRM reupload should be accepted");
+        if let Some(slowed_score) = score_non_drm_candidate(&target, &slowed) {
+            assert!(good_score > slowed_score);
+        }
+        assert!(score_non_drm_candidate(&target, &drm_cand).is_none());
+        assert!(score_non_drm_candidate(&target, &preview_cand).is_none());
+        assert!(score_non_drm_candidate(&target, &wrong_song).is_none());
+    }
+
+    #[test]
+    fn build_alt_search_queries_avoids_duplicate_artist_name() {
+        let track = make_test_track(
+            20,
+            "Daft Punk - One More Time (Official Video)",
+            "Daft Punk",
+            320_000,
+            vec![],
+        );
+        assert_eq!(
+            build_alt_search_queries(&track),
+            vec!["Daft Punk - One More Time".to_string()]
+        );
+
+        let plain = make_test_track(21, "One More Time (Official Audio)", "Daft Punk", 320_000, vec![]);
+        assert_eq!(
+            build_alt_search_queries(&plain),
+            vec![
+                "Daft Punk One More Time".to_string(),
+                "One More Time".to_string()
+            ]
+        );
     }
 }

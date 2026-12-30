@@ -15,7 +15,9 @@ use crate::models::{
     push_recent_query, push_recent_search_item,
 };
 use crate::oauth::{self, OAuthTokenSet};
-use crate::soundcloud::{SoundCloudClient, fetch_waveform, looks_like_soundcloud_url};
+use crate::soundcloud::{
+    SoundCloudClient, StreamResolution, fetch_waveform, looks_like_soundcloud_url,
+};
 use crate::theme::Theme;
 use crate::tray::{TrayEvent, TrayService, TrayState};
 use crate::ui::components::{
@@ -254,7 +256,7 @@ enum AppMessage {
         track_id: u64,
         title: String,
         duration_sec: f64,
-        result: Result<String, String>,
+        result: Result<StreamResolution, String>,
     },
     Audio(AudioEvent),
     MediaControl(MediaControlEvent),
@@ -451,6 +453,7 @@ pub struct SoundrustApp {
     pub(crate) lyrics_visual_alphas: Vec<f32>,
     pub(crate) lyrics_visual_track_id: Option<u64>,
     pub(crate) lyrics_offset_ms: HashMap<u64, i64>,
+    active_drm_substitute: Option<Track>,
     toast: Option<Toast>,
 }
 
@@ -705,6 +708,7 @@ impl SoundrustApp {
             lyrics_visual_alphas: Vec::new(),
             lyrics_visual_track_id: None,
             lyrics_offset_ms: HashMap::new(),
+            active_drm_substitute: None,
             toast: None,
         };
 
@@ -2660,8 +2664,28 @@ impl SoundrustApp {
                     return;
                 }
                 match result {
-                    Ok(url) => self.audio.load(url, title, duration_sec),
+                    Ok(StreamResolution::Direct { url }) => {
+                        self.active_drm_substitute = None;
+                        self.audio.load(url, title, duration_sec);
+                    }
+                    Ok(StreamResolution::Alternative { url, track: alt }) => {
+                        let alt_title = format!("{} - {}", alt.user.username, alt.title);
+                        let alt_duration_sec = if alt.duration_ms > 0 {
+                            (alt.duration_ms / 1000) as f64
+                        } else {
+                            duration_sec
+                        };
+                        let notice = format!(
+                            "DRM track — playing non-DRM version: \"{}\" by {}",
+                            alt.title, alt.user.username
+                        );
+                        self.active_drm_substitute = Some(alt);
+                        self.player.duration_sec = alt_duration_sec;
+                        self.audio.load(url, alt_title, alt_duration_sec);
+                        self.show_toast(notice, false);
+                    }
                     Err(err) => {
+                        self.active_drm_substitute = None;
                         self.player.status = PlaybackStatus::Stopped;
                         self.player_pos_anchor = None;
                         self.playback_tick_task = None;
@@ -3298,6 +3322,7 @@ impl SoundrustApp {
         };
         self.current_index = Some(index);
         self.current_track = Some(track.clone());
+        self.active_drm_substitute = None;
         self.request_artwork(&track);
         self.ensure_waveform(&track);
         self.record_history(&track);
@@ -3340,9 +3365,10 @@ impl SoundrustApp {
         let track_id = track.id;
         let title = format!("{} - {}", track.user.username, track.title);
         let duration_sec = (track.duration_ms / 1000) as f64;
+        let allow_non_drm_fallback = self.config.find_non_drm_alternative;
         self.rt.spawn(async move {
             let result = client
-                .resolve_stream_url(&track)
+                .resolve_playable_stream(&track, allow_non_drm_fallback)
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx.send(AppMessage::StreamResolved {
@@ -5767,6 +5793,8 @@ impl SoundrustApp {
                                             .truncate()
                                             .child(if is_active && is_playing_now {
                                                 format!("Playing · {stats}")
+                                            } else if track.is_drm_only() {
+                                                format!("DRM protected · {stats}")
                                             } else if track.is_preview_only {
                                                 format!("30s preview · {stats}")
                                             } else {
@@ -8723,7 +8751,11 @@ impl SoundrustApp {
                                     .genre
                                     .clone()
                                     .unwrap_or_else(|| "Music".to_string());
-                                let stream_state = if active.is_preview_only {
+                                let stream_state = if self.active_drm_substitute.is_some() {
+                                    "Non-DRM substitute"
+                                } else if active.is_drm_only() {
+                                    "DRM protected"
+                                } else if active.is_preview_only {
                                     "30s preview"
                                 } else {
                                     "HLS stream ready"

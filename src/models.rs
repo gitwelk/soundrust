@@ -294,6 +294,23 @@ pub struct Track {
 }
 
 impl Track {
+    pub fn has_drm_transcoding(&self) -> bool {
+        self.transcodings.iter().any(Transcoding::is_drm_protected)
+    }
+
+    pub fn has_full_non_drm_transcoding(&self) -> bool {
+        self.transcodings
+            .iter()
+            .any(|t| !t.is_drm_protected() && !t.snipped)
+    }
+
+    pub fn is_drm_only(&self) -> bool {
+        !self.transcodings.is_empty() && !self.transcodings.iter().any(|t| !t.is_drm_protected())
+    }
+
+    pub fn is_drm_restricted(&self) -> bool {
+        self.has_drm_transcoding() && !self.has_full_non_drm_transcoding()
+    }
     pub fn display_artwork(&self) -> Option<String> {
         self.artwork_url
             .as_deref()
@@ -375,6 +392,13 @@ pub struct Transcoding {
     pub mime_type: String,
     pub quality: Option<String>,
     pub snipped: bool,
+}
+
+impl Transcoding {
+    pub fn is_drm_protected(&self) -> bool {
+        let proto = self.protocol.to_ascii_lowercase();
+        proto.contains("encrypted") || proto.contains("drm")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -822,6 +846,8 @@ pub struct AppConfig {
     pub close_to_tray: bool,
     #[serde(default)]
     pub collapse_queue_on_start: bool,
+    #[serde(default = "default_true")]
+    pub find_non_drm_alternative: bool,
 }
 
 impl Default for AppConfig {
@@ -843,6 +869,7 @@ impl Default for AppConfig {
             local_history: Vec::new(),
             close_to_tray: true,
             collapse_queue_on_start: false,
+            find_non_drm_alternative: true,
         }
     }
 }
@@ -1207,5 +1234,18 @@ mod tests {
         let json = serde_json::to_string(&parsed).unwrap();
         let reloaded: AppConfig = serde_json::from_str(&json).unwrap();
         assert!(reloaded.collapse_queue_on_start);
+    }
+
+    #[test]
+    fn app_config_find_non_drm_alternative_defaults_true_and_round_trips() {
+        let legacy = r#"{"client_id":null,"oauth_token":null,"volume":0.7,"recent_searches":[]}"#;
+        let mut parsed: AppConfig = serde_json::from_str(legacy).unwrap();
+        assert!(parsed.find_non_drm_alternative);
+        assert!(AppConfig::default().find_non_drm_alternative);
+
+        parsed.find_non_drm_alternative = false;
+        let json = serde_json::to_string(&parsed).unwrap();
+        let reloaded: AppConfig = serde_json::from_str(&json).unwrap();
+        assert!(!reloaded.find_non_drm_alternative);
     }
 }
