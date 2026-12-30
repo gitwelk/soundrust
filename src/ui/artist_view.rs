@@ -176,7 +176,12 @@ impl SoundrustApp {
                                 .absolute()
                                 .inset_0()
                                 .opacity(0.26)
-                                .child(img(banner_img).size_full().object_fit(ObjectFit::Cover)),
+                                .child(
+                                    img(banner_img)
+                                        .size_full()
+                                        .object_fit(ObjectFit::Cover)
+                                        .rounded_b(px(17.0)),
+                                ),
                         )
                     })
                     .child(

@@ -2,8 +2,9 @@ use crate::artwork::{decode_embedded_image, placeholder_accent_for, placeholder_
 use crate::theme::Theme;
 use gpui::{
     Animation, AnimationElement, AnimationExt, AnyElement, App, Div, ElementId, FontWeight, Hsla,
-    IntoElement, MouseButton, ParentElement, RenderImage, SharedString, Stateful, Styled, Window,
-    div, img, linear_color_stop, linear_gradient, prelude::*, pulsating_between, px,
+    IntoElement, MouseButton, ObjectFit, ParentElement, RenderImage, SharedString, Stateful,
+    Styled, Window, div, img, linear_color_stop, linear_gradient, prelude::*, pulsating_between,
+    px,
 };
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
@@ -119,6 +120,7 @@ pub fn cover_art(
     radius_px: f32,
 ) -> AnyElement {
     if let Some(rendered) = image {
+        let inner_radius = (radius_px - 1.0).max(0.0);
         div()
             .w(px(size_px))
             .h(px(size_px))
@@ -128,7 +130,12 @@ pub fn cover_art(
             .border_1()
             .border_color(Theme::with_alpha(Theme::text_primary(), 0.16))
             .shadow(Theme::shadow_artwork())
-            .child(img(rendered).w(px(size_px)).h(px(size_px)))
+            .child(
+                img(rendered)
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+                    .rounded(px(inner_radius)),
+            )
             .into_any_element()
     } else {
         let (a, b) = placeholder_gradient_for(seed);
@@ -194,7 +201,12 @@ pub fn artist_avatar(
             .border_1()
             .border_color(Theme::with_alpha(Theme::text_primary(), 0.22))
             .shadow(Theme::shadow_artwork())
-            .child(img(rendered).w(px(size_px)).h(px(size_px)))
+            .child(
+                img(rendered)
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+                    .rounded_full(),
+            )
             .into_any_element()
     } else {
         let (a, b) = placeholder_gradient_for(seed);
