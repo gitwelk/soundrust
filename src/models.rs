@@ -469,14 +469,29 @@ impl WaveformData {
             return Self { samples: Vec::new() };
         }
         let max_val = raw.iter().copied().fold(0.0f32, f32::max).max(1.0);
-        let chunk = (raw.len() as f32 / target_bars as f32).max(1.0);
         let mut samples = Vec::with_capacity(target_bars);
-        for i in 0..target_bars {
-            let start = (i as f32 * chunk) as usize;
-            let end = (((i + 1) as f32 * chunk) as usize).min(raw.len()).max(start + 1);
-            let sum: f32 = raw[start..end].iter().sum();
-            let avg = (sum / (end - start) as f32) / max_val;
-            samples.push(avg.clamp(0.12, 1.0));
+        if raw.len() >= target_bars {
+            let chunk = raw.len() as f64 / target_bars as f64;
+            for i in 0..target_bars {
+                let start = ((i as f64 * chunk) as usize).min(raw.len() - 1);
+                let end = (((i + 1) as f64 * chunk) as usize)
+                    .max(start + 1)
+                    .min(raw.len());
+                let sum: f32 = raw[start..end].iter().sum();
+                let avg = (sum / (end - start) as f32) / max_val;
+                samples.push(avg.clamp(0.12, 1.0));
+            }
+        } else {
+            let last = raw.len() - 1;
+            let denom = (target_bars - 1) as f32;
+            for i in 0..target_bars {
+                let pos = i as f32 * last as f32 / denom;
+                let lo = (pos.floor() as usize).min(last);
+                let hi = (lo + 1).min(last);
+                let frac = pos - lo as f32;
+                let val = raw[lo] * (1.0 - frac) + raw[hi] * frac;
+                samples.push((val / max_val).clamp(0.12, 1.0));
+            }
         }
         Self { samples }
     }
@@ -664,5 +679,35 @@ pub fn format_iso_date(raw: &str) -> Option<String> {
         Some(trimmed[..10].replace('/', "-"))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waveform_from_raw_samples_upsamples_without_panicking() {
+        let raw: Vec<f32> = (0..64).map(|i| 0.2 + (i as f32 / 63.0) * 0.8).collect();
+        let wf = WaveformData::from_raw_samples(&raw, 96);
+        assert_eq!(wf.samples.len(), 96);
+        assert!(wf.samples.iter().all(|v| (0.12..=1.0).contains(v)));
+        assert!((wf.samples[0] - raw[0]).abs() < 1e-5);
+        assert!((wf.samples[95] - raw[63]).abs() < 1e-5);
+    }
+
+    #[test]
+    fn waveform_from_raw_samples_handles_downsampling_and_edge_cases() {
+        let raw: Vec<f32> = (0..180).map(|i| (i % 100) as f32).collect();
+        let wf = WaveformData::from_raw_samples(&raw, 64);
+        assert_eq!(wf.samples.len(), 64);
+        assert!(wf.samples.iter().all(|v| (0.12..=1.0).contains(v)));
+
+        let single = WaveformData::from_raw_samples(&[0.5], 5);
+        assert_eq!(single.samples.len(), 5);
+        assert!(single.samples.iter().all(|&v| (v - 0.5).abs() < 1e-5));
+
+        assert!(WaveformData::from_raw_samples(&[], 64).samples.is_empty());
+        assert!(WaveformData::from_raw_samples(&[0.5], 0).samples.is_empty());
     }
 }
