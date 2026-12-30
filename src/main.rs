@@ -15,6 +15,23 @@ use gpui::{
 use std::sync::Arc;
 use ui::SoundrustApp;
 
+const APP_ID: &str = "soundrust";
+
+#[cfg(target_os = "linux")]
+const WINDOW_ICON_BYTES: &[u8] = include_bytes!("../assets/icons/soundrust-icon-128.png");
+
+fn load_window_icon() -> Option<Arc<image::RgbaImage>> {
+    #[cfg(target_os = "linux")]
+    {
+        let decoded = image::load_from_memory(WINDOW_ICON_BYTES).ok()?;
+        Some(Arc::new(decoded.to_rgba8()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 fn main() {
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -25,6 +42,8 @@ fn main() {
     );
 
     gpui_platform::application().run(move |cx: &mut App| {
+        cx.set_app_identity(APP_ID, "Soundrust");
+
         let bounds = Bounds::centered(None, size(px(1360.0), px(840.0)), cx);
         let rt = runtime.clone();
 
@@ -33,6 +52,8 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(980.0), px(640.0))),
                 window_decorations: cfg!(target_os = "linux").then_some(WindowDecorations::Client),
+                app_id: Some(APP_ID.to_string()),
+                icon: load_window_icon(),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Soundrust".into()),
                     appears_transparent: true,

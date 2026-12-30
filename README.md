@@ -35,6 +35,14 @@ Lightweight cross-platform SoundCloud desktop client built with **Rust** and **G
 cargo run --release
 ```
 
+### Linux Desktop Entry & Wayland Icon
+
+On Wayland, window icons are resolved from the desktop entry matching the window's `app_id` (`soundrust`). Install the `.desktop` file and icons locally with:
+
+```bash
+./scripts/install_desktop.sh
+```
+
 ## Connecting SoundCloud
 
 1. **Guest mode (charts & search)**: Works automatically once Soundrust reaches `soundcloud.com` and extracts a `client_id` (you can also trigger **Auto-discover client ID** in **Settings**).

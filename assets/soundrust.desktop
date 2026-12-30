@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Soundrust
+Comment=Lightweight SoundCloud desktop client
+Exec=soundrust
+Icon=soundrust
+Terminal=false
+Categories=AudioVideo;Audio;Music;Player;
+StartupWMClass=soundrust
+StartupNotify=true
