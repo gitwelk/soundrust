@@ -9243,6 +9243,16 @@ impl SoundrustApp {
             .h(px(if dock_lyric_peek.is_some() { 94.0 } else { 82.0 }))
             .flex()
             .flex_col()
+            .occlude()
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                let mut changed = this.handle_eq_drag_move(event.position);
+                if this.handle_waveform_drag_move(event.position) {
+                    changed = true;
+                }
+                if changed {
+                    cx.notify();
+                }
+            }))
             .when(track.is_some(), |el| {
                 el.child(self.render_ambient_wash(0.20, 0.10, 21.0))
             })
