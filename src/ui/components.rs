@@ -3,9 +3,10 @@ use crate::theme::Theme;
 use gpui::{
     AnyElement, App, Bounds, Corners, Div, ElementId, FontWeight, Hsla, IntoElement, MouseButton,
     ObjectFit, ParentElement, Pixels, Point, RenderImage, SharedString, Stateful, Styled, Window,
-    canvas, div, img, linear_color_stop, linear_gradient, prelude::*, px, size, svg,
+    canvas, div, fill, img, linear_color_stop, linear_gradient, point, prelude::*, px, size, svg,
 };
 use image::{Frame, ImageBuffer, Rgba};
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
@@ -724,7 +725,7 @@ pub fn obsidian_switch(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
 
 pub fn mirrored_waveform(
     id_prefix: impl Into<SharedString>,
-    samples: &[f32],
+    samples: Arc<[f32]>,
     progress: f32,
     height_px: f32,
     gap_px: f32,
@@ -735,7 +736,7 @@ pub fn mirrored_waveform(
 
 pub fn mirrored_waveform_with_markers(
     id_prefix: impl Into<SharedString>,
-    samples: &[f32],
+    samples: Arc<[f32]>,
     progress: f32,
     height_px: f32,
     gap_px: f32,
@@ -748,133 +749,154 @@ pub fn mirrored_waveform_with_markers(
     let upper_max = (height_px * 0.66 - 1.0).max(4.0);
     let lower_max = (height_px * 0.30 - 1.0).max(2.0);
     let reflect_played = Theme::with_alpha(Theme::sc_orange(), 0.34);
+    let unplayed = Theme::wave_unplayed();
+    let unplayed_reflect = Theme::wave_unplayed_reflect();
+    let marker_color = Theme::sc_orange_bright();
+    let orange_grad = linear_gradient(
+        180.0,
+        linear_color_stop(Theme::sc_orange_bright(), 0.0),
+        linear_color_stop(Theme::sc_orange(), 1.0),
+    );
 
-    let mut marker_bins = vec![false; total];
-    for &r in marker_ratios {
-        if (0.0..=1.0).contains(&r) {
-            let bin = ((r * total as f32) as usize).min(total - 1);
-            marker_bins[bin] = true;
+    let marker_bins: Vec<bool> = if marker_ratios.is_empty() {
+        Vec::new()
+    } else {
+        let mut bins = vec![false; total];
+        for &r in marker_ratios {
+            if (0.0..=1.0).contains(&r) {
+                let bin = ((r * total as f32) as usize).min(total - 1);
+                bins[bin] = true;
+            }
         }
-    }
+        bins
+    };
 
-    div()
-        .flex()
-        .items_stretch()
-        .h(px(height_px))
-        .w_full()
-        .gap(px(gap_px))
-        .children(samples.iter().enumerate().map(|(i, amp)| {
-            let bar_ratio = (i as f32 + 0.5) / total as f32;
-            let bar_fill = (clamped * total as f32 - i as f32).clamp(0.0, 1.0);
-            let has_marker = marker_bins[i];
-            let up_h = (amp * upper_max).clamp(2.0, upper_max);
-            let low_h = (amp * lower_max * 0.86).clamp(1.5, lower_max);
+    let bounds_cell = Rc::new(Cell::new(Bounds::default()));
+    let bounds_for_paint = bounds_cell.clone();
 
-            let orange_grad = || {
-                linear_gradient(
-                    180.0,
-                    linear_color_stop(Theme::sc_orange_bright(), 0.0),
-                    linear_color_stop(Theme::sc_orange(), 1.0),
-                )
-            };
+    let upper_radii = Corners {
+        top_left: px(1.0),
+        top_right: px(1.0),
+        bottom_right: px(0.0),
+        bottom_left: px(0.0),
+    };
+    let upper_partial_radii = Corners {
+        top_left: px(1.0),
+        top_right: px(0.0),
+        bottom_right: px(0.0),
+        bottom_left: px(0.0),
+    };
+    let lower_radii = Corners {
+        top_left: px(0.0),
+        top_right: px(0.0),
+        bottom_right: px(1.0),
+        bottom_left: px(1.0),
+    };
+    let lower_partial_radii = Corners {
+        top_left: px(0.0),
+        top_right: px(0.0),
+        bottom_right: px(0.0),
+        bottom_left: px(1.0),
+    };
 
-            let upper_bar = if bar_fill >= 1.0 {
-                div().w_full().h(px(up_h)).rounded_t(px(1.0)).bg(orange_grad())
-            } else if bar_fill <= 0.0 {
-                div()
-                    .w_full()
-                    .h(px(up_h))
-                    .rounded_t(px(1.0))
-                    .bg(Theme::wave_unplayed())
-            } else {
-                div()
-                    .w_full()
-                    .h(px(up_h))
-                    .rounded_t(px(1.0))
-                    .bg(Theme::wave_unplayed())
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .h_full()
-                            .w(gpui::relative(bar_fill))
-                            .rounded_tl(px(1.0))
-                            .bg(orange_grad()),
-                    )
-            };
+    let wf_canvas = canvas(
+        move |bounds, _, _| bounds,
+        move |bounds: Bounds<Pixels>, _, window, _| {
+            bounds_for_paint.set(bounds);
+            let width_f = f32::from(bounds.size.width);
+            if width_f <= 0.0 || samples.is_empty() {
+                return;
+            }
+            let total_gaps = gap_px * (total.saturating_sub(1) as f32);
+            let bar_w = ((width_f - total_gaps) / total as f32).max(1.0);
+            let step = bar_w + gap_px;
+            let origin_x = f32::from(bounds.origin.x);
+            let origin_y = f32::from(bounds.origin.y);
+            let upper_bottom = origin_y + upper_max + 1.0;
+            let lower_top = upper_bottom + 1.5;
+            let played_cursor = clamped * total as f32;
 
-            let lower_bar = if bar_fill >= 1.0 {
-                div()
-                    .w_full()
-                    .h(px(low_h))
-                    .rounded_b(px(1.0))
-                    .bg(reflect_played)
-            } else if bar_fill <= 0.0 {
-                div()
-                    .w_full()
-                    .h(px(low_h))
-                    .rounded_b(px(1.0))
-                    .bg(Theme::wave_unplayed_reflect())
-            } else {
-                div()
-                    .w_full()
-                    .h(px(low_h))
-                    .rounded_b(px(1.0))
-                    .bg(Theme::wave_unplayed_reflect())
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .h_full()
-                            .w(gpui::relative(bar_fill))
-                            .rounded_bl(px(1.0))
-                            .bg(reflect_played),
-                    )
-            };
+            for (i, &amp) in samples.iter().enumerate() {
+                let x = origin_x + i as f32 * step;
+                let bar_fill = (played_cursor - i as f32).clamp(0.0, 1.0);
+                let up_h = (amp * upper_max).clamp(2.0, upper_max);
+                let low_h = (amp * lower_max * 0.86).clamp(1.5, lower_max);
+                let up_y = upper_bottom - up_h;
 
-            let cb = on_seek.clone();
-            div()
-                .id(SharedString::from(format!("{prefix}-b-{i}")))
-                .flex_1()
-                .min_w(px(2.0))
-                .h_full()
-                .flex()
-                .flex_col()
-                .when(cb.is_some(), |el| el.cursor_pointer())
-                .when_some(cb, |el, seek| {
-                    el.on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                        seek(bar_ratio, window, cx);
-                    })
+                if marker_bins.get(i).copied().unwrap_or(false) {
+                    let dot_x = x + (bar_w - 3.0) * 0.5;
+                    let dot_y = up_y - 5.0;
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(point(px(dot_x), px(dot_y)), size(px(3.0), px(3.0))),
+                            marker_color,
+                        )
+                        .corner_radii(Corners::all(px(1.5))),
+                    );
+                }
+
+                let up_bounds = Bounds::new(point(px(x), px(up_y)), size(px(bar_w), px(up_h)));
+                if bar_fill >= 1.0 {
+                    window.paint_quad(fill(up_bounds, orange_grad).corner_radii(upper_radii));
+                } else if bar_fill <= 0.0 {
+                    window.paint_quad(fill(up_bounds, unplayed).corner_radii(upper_radii));
+                } else {
+                    window.paint_quad(fill(up_bounds, unplayed).corner_radii(upper_radii));
+                    let fill_bounds = Bounds::new(
+                        point(px(x), px(up_y)),
+                        size(px(bar_w * bar_fill), px(up_h)),
+                    );
+                    window.paint_quad(
+                        fill(fill_bounds, orange_grad).corner_radii(upper_partial_radii),
+                    );
+                }
+
+                let low_bounds =
+                    Bounds::new(point(px(x), px(lower_top)), size(px(bar_w), px(low_h)));
+                if bar_fill >= 1.0 {
+                    window.paint_quad(
+                        fill(low_bounds, reflect_played).corner_radii(lower_radii),
+                    );
+                } else if bar_fill <= 0.0 {
+                    window.paint_quad(
+                        fill(low_bounds, unplayed_reflect).corner_radii(lower_radii),
+                    );
+                } else {
+                    window.paint_quad(
+                        fill(low_bounds, unplayed_reflect).corner_radii(lower_radii),
+                    );
+                    let fill_bounds = Bounds::new(
+                        point(px(x), px(lower_top)),
+                        size(px(bar_w * bar_fill), px(low_h)),
+                    );
+                    window.paint_quad(
+                        fill(fill_bounds, reflect_played).corner_radii(lower_partial_radii),
+                    );
+                }
+            }
+        },
+    )
+    .size_full();
+
+    div().w_full().h(px(height_px)).child(
+        div()
+            .id(prefix)
+            .size_full()
+            .when(on_seek.is_some(), |el| el.cursor_pointer())
+            .when_some(on_seek, |el, seek| {
+                el.on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                    let bounds = bounds_cell.get();
+                    let w = f32::from(bounds.size.width);
+                    if w > 0.0 {
+                        let ratio =
+                            ((f32::from(event.position.x) - f32::from(bounds.origin.x)) / w)
+                                .clamp(0.0, 1.0);
+                        seek(ratio, window, cx);
+                    }
                 })
-                .child(
-                    div()
-                        .h(px(upper_max + 1.0))
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .justify_end()
-                        .items_center()
-                        .when(has_marker, |el| {
-                            el.child(
-                                div()
-                                    .w(px(3.0))
-                                    .h(px(3.0))
-                                    .mb(px(2.0))
-                                    .rounded_full()
-                                    .bg(Theme::sc_orange_bright()),
-                            )
-                        })
-                        .child(upper_bar),
-                )
-                .child(div().h(px(1.5)).w_full())
-                .child(
-                    div()
-                        .h(px(lower_max + 1.0))
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .justify_start()
-                        .child(lower_bar),
-                )
-        }))
+            })
+            .child(wf_canvas),
+    )
 }
 
 pub fn eq_bars(is_playing: bool) -> Div {

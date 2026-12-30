@@ -35,6 +35,7 @@ use gpui::{
     Window, div, ease_out_quint, linear_color_stop, linear_gradient, prelude::*, px, svg,
 };
 use souvlaki::{MediaControlEvent, SeekDirection};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -233,6 +234,7 @@ pub struct SoundrustApp {
     likes_tab: LikesTab,
     search_tab: SearchTab,
     inspector_open: bool,
+    inspector_mounted: Rc<Cell<bool>>,
     inspector_tab: InspectorTab,
     nav_history: Vec<NavRoute>,
     nav_history_idx: usize,
@@ -355,6 +357,7 @@ pub struct SoundrustApp {
 
     artwork_cache: ArtworkCache,
     waveforms: HashMap<u64, WaveformData>,
+    waveform_samples_cache: HashMap<(u64, usize), Arc<[f32]>>,
     ambient_accent: Hsla,
     toast: Option<Toast>,
 }
@@ -447,6 +450,7 @@ impl SoundrustApp {
             likes_tab: LikesTab::Tracks,
             search_tab: SearchTab::All,
             inspector_open: true,
+            inspector_mounted: Rc::new(Cell::new(true)),
             inspector_tab: InspectorTab::Queue,
             nav_history: vec![NavRoute::Discover],
             nav_history_idx: 0,
@@ -553,6 +557,7 @@ impl SoundrustApp {
             repeat_mode: RepeatMode::Off,
             artwork_cache: ArtworkCache::new(),
             waveforms: HashMap::new(),
+            waveform_samples_cache: HashMap::new(),
             ambient_accent: Theme::sc_orange(),
             toast: None,
         };
@@ -2214,6 +2219,8 @@ impl SoundrustApp {
             }
             AppMessage::WaveformLoaded(track_id, wf) => {
                 self.waveforms.insert(track_id, wf);
+                self.waveform_samples_cache
+                    .retain(|&(id, _), _| id != track_id);
             }
             AppMessage::StreamResolved {
                 track_id,
@@ -2410,16 +2417,26 @@ impl SoundrustApp {
         });
     }
 
-    pub(crate) fn waveform_samples(&self, track_id: u64, bars: usize) -> Vec<f32> {
-        if let Some(wf) = self.waveforms.get(&track_id)
+    pub(crate) fn waveform_samples(&mut self, track_id: u64, bars: usize) -> Arc<[f32]> {
+        if let Some(cached) = self.waveform_samples_cache.get(&(track_id, bars)) {
+            return cached.clone();
+        }
+        let samples: Arc<[f32]> = if let Some(wf) = self.waveforms.get(&track_id)
             && !wf.samples.is_empty()
         {
             if wf.samples.len() == bars {
-                return wf.samples.clone();
+                wf.samples.as_slice().into()
+            } else {
+                WaveformData::from_raw_samples(&wf.samples, bars)
+                    .samples
+                    .into()
             }
-            return WaveformData::from_raw_samples(&wf.samples, bars).samples;
-        }
-        WaveformData::synthetic(track_id, bars).samples
+        } else {
+            WaveformData::synthetic(track_id, bars).samples.into()
+        };
+        self.waveform_samples_cache
+            .insert((track_id, bars), samples.clone());
+        samples
     }
 
     pub(crate) fn artwork_for(&mut self, track: &Track) -> Option<CachedArtwork> {
@@ -2573,7 +2590,7 @@ impl SoundrustApp {
         &self,
         cx: &mut Context<Self>,
         track: Track,
-        list: Vec<Track>,
+        list: Rc<[Track]>,
         index: usize,
     ) -> SeekCallback {
         let weak = cx.entity().downgrade();
@@ -2582,7 +2599,7 @@ impl SoundrustApp {
                 if this.active_tab == NavTab::Search {
                     this.record_recent_track(&track);
                 }
-                this.seek_track(track.clone(), list.clone(), index, ratio);
+                this.seek_track(track.clone(), list.to_vec(), index, ratio);
                 cx.notify();
             });
         })
@@ -3930,7 +3947,8 @@ impl SoundrustApp {
                                     .with_spring(
                                         "sidebar-nav-indicator-opacity",
                                         SpringAnimation::new(fade_spring)
-                                            .to(indicator_target_opacity),
+                                            .to(indicator_target_opacity)
+                                            .with_epsilon(0.005),
                                         |el, a| {
                                             el.map_element(|inner| inner.opacity(a.clamp(0.0, 1.0)))
                                         },
@@ -3997,7 +4015,8 @@ impl SoundrustApp {
                                                             "nav-icon-color-{label}"
                                                         )),
                                                         SpringAnimation::new(item_spring)
-                                                            .to(target_active),
+                                                            .to(target_active)
+                                                            .with_epsilon(0.01),
                                                         move |el, t| {
                                                             let color = Hsla::interpolate(
                                                                 Theme::text_secondary(),
@@ -4031,7 +4050,8 @@ impl SoundrustApp {
                                                             "nav-label-color-{label}"
                                                         )),
                                                         SpringAnimation::new(item_spring)
-                                                            .to(target_active),
+                                                            .to(target_active)
+                                                            .with_epsilon(0.01),
                                                         |el, t| {
                                                             let color = Hsla::interpolate(
                                                                 Theme::text_secondary(),
@@ -4696,7 +4716,7 @@ impl SoundrustApp {
     ) -> Div {
         let current_id = self.current_track.as_ref().map(|t| t.id);
         let is_playing_now = self.player.status == PlaybackStatus::Playing;
-        let full_list = tracks.to_vec();
+        let full_list: Rc<[Track]> = tracks.into();
 
         div()
             .flex()
@@ -4767,7 +4787,7 @@ impl SoundrustApp {
                                         if current_id == Some(list_clone[idx].id) {
                                             this.toggle_play_pause();
                                         } else {
-                                            this.play_track_from_list(list_clone.clone(), idx);
+                                            this.play_track_from_list(list_clone.to_vec(), idx);
                                         }
                                         cx.notify();
                                     }))
@@ -4864,7 +4884,7 @@ impl SoundrustApp {
                             .child(
                                 div().flex_1().min_w_0().child(mirrored_waveform(
                                     format!("{prefix}-wf-{}-{idx}", track.id),
-                                    &samples,
+                                    samples,
                                     progress,
                                     38.0,
                                     1.5,
@@ -5006,9 +5026,10 @@ impl SoundrustApp {
                     .iter()
                     .position(|t| t.id == track.id)
                     .unwrap_or(0);
+                let all_tracks_rc: Rc<[Track]> = all_tracks.as_slice().into();
                 let seek_cb =
-                    self.seek_callback(cx, track.clone(), all_tracks.clone(), featured_idx);
-                let list_for_play = all_tracks.clone();
+                    self.seek_callback(cx, track.clone(), all_tracks_rc.clone(), featured_idx);
+                let list_for_play = all_tracks_rc;
                 let track_open = track.clone();
                 let track_like = track.clone();
                 let track_repost = track.clone();
@@ -5083,7 +5104,7 @@ impl SoundrustApp {
                                                                         this.toggle_play_pause();
                                                                     } else {
                                                                         this.play_track_from_list(
-                                                                            list_for_play.clone(),
+                                                                            list_for_play.to_vec(),
                                                                             featured_idx,
                                                                         );
                                                                     }
@@ -5243,7 +5264,7 @@ impl SoundrustApp {
                                         )
                                         .child(mirrored_waveform(
                                             "spotlight-wf",
-                                            &samples,
+                                            samples,
                                             progress,
                                             64.0,
                                             2.0,
@@ -5822,7 +5843,7 @@ impl SoundrustApp {
     ) -> Div {
         let current_id = self.current_track.as_ref().map(|t| t.id);
         let is_playing_now = self.player.status == PlaybackStatus::Playing;
-        let full_list = tracks.to_vec();
+        let full_list: Rc<[Track]> = tracks.into();
 
         div()
             .w_full()
@@ -5887,7 +5908,7 @@ impl SoundrustApp {
                                 if current_id == Some(list_clone[idx].id) {
                                     this.toggle_play_pause();
                                 } else {
-                                    this.play_track_from_list(list_clone.clone(), idx);
+                                    this.play_track_from_list(list_clone.to_vec(), idx);
                                 }
                                 cx.notify();
                             }))
@@ -7873,7 +7894,7 @@ impl SoundrustApp {
         };
         let dock_seek_cb = track.as_ref().map(|t| {
             let idx = self.current_index.unwrap_or(0);
-            self.seek_callback(cx, t.clone(), self.queue.clone(), idx)
+            self.seek_callback(cx, t.clone(), Rc::from(self.queue.as_slice()), idx)
         });
         let repeat_icon = match self.repeat_mode {
             RepeatMode::One => ICON_REPEAT_ONE,
@@ -8079,7 +8100,7 @@ impl SoundrustApp {
                                     .child(
                                         div().flex_1().min_w_0().child(mirrored_waveform(
                                             "dock-wf",
-                                            &samples,
+                                            samples,
                                             progress,
                                             24.0,
                                             1.5,
@@ -8238,7 +8259,15 @@ impl Render for SoundrustApp {
         };
 
         let content = self.render_content(cx).into_any_element();
-        let inspector_panel = self.render_inspector(cx).into_any_element();
+        if inspector_open {
+            self.inspector_mounted.set(true);
+        }
+        let inspector_panel = if inspector_open || self.inspector_mounted.get() {
+            Some(self.render_inspector(cx).into_any_element())
+        } else {
+            None
+        };
+        let inspector_mounted = self.inspector_mounted.clone();
         let nav_gen = self.nav_transition_gen;
         let nav_dir = self.nav_transition_dir;
         const INSPECTOR_WIDTH: f32 = 316.0;
@@ -8297,7 +8326,7 @@ impl Render for SoundrustApp {
                                         "inspector-drawer-progress",
                                         SpringAnimation::new(drawer_spring)
                                             .to(drawer_target)
-                                            .with_epsilon(0.001),
+                                            .with_epsilon(0.003),
                                         move |el, raw_p| {
                                             let p = raw_p.clamp(0.0, 1.0);
                                             let content_pad_x = 32.0 - 4.0 * p;
@@ -8342,8 +8371,10 @@ impl Render for SoundrustApp {
                                             );
 
                                             if p <= 0.001 {
+                                                inspector_mounted.set(false);
                                                 return row;
                                             }
+                                            inspector_mounted.set(true);
 
                                             let drawer_width = INSPECTOR_TOTAL_WIDTH * p;
                                             let hairline_alpha = (p * 4.0).clamp(0.0, 1.0);
@@ -8373,7 +8404,10 @@ impl Render for SoundrustApp {
                                                                     .w(px(INSPECTOR_WIDTH))
                                                                     .h_full()
                                                                     .opacity(content_alpha)
-                                                                    .child(inspector_panel),
+                                                                    .when_some(
+                                                                        inspector_panel,
+                                                                        |el, panel| el.child(panel),
+                                                                    ),
                                                             ),
                                                     ),
                                             )

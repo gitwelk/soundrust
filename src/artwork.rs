@@ -1,6 +1,7 @@
 use gpui::{Hsla, RenderImage, rgba};
 use image::{Frame, ImageBuffer, Rgba, imageops::FilterType};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
@@ -36,8 +37,8 @@ pub struct CachedArtwork {
 }
 
 pub struct ArtworkCache {
-    entries: HashMap<String, CachedArtwork>,
-    order: VecDeque<String>,
+    entries: HashMap<String, (CachedArtwork, Cell<u64>)>,
+    clock: Cell<u64>,
     in_flight: HashSet<String>,
     failed_until: HashMap<String, Instant>,
 }
@@ -46,17 +47,18 @@ impl ArtworkCache {
     pub fn new() -> Self {
         Self {
             entries: HashMap::new(),
-            order: VecDeque::new(),
+            clock: Cell::new(0),
             in_flight: HashSet::new(),
             failed_until: HashMap::new(),
         }
     }
 
-    pub fn get(&mut self, url: &str) -> Option<CachedArtwork> {
-        let entry = self.entries.get(url)?.clone();
-        self.order.retain(|u| u != url);
-        self.order.push_back(url.to_string());
-        Some(entry)
+    pub fn get(&self, url: &str) -> Option<CachedArtwork> {
+        let (entry, last_used) = self.entries.get(url)?;
+        let tick = self.clock.get().wrapping_add(1);
+        self.clock.set(tick);
+        last_used.set(tick);
+        Some(entry.clone())
     }
 
     pub fn begin_fetch(&mut self, url: &str) -> bool {
@@ -82,13 +84,18 @@ impl ArtworkCache {
         };
         self.failed_until.remove(&url);
         if self.entries.len() >= MAX_CACHED_IMAGES
-            && let Some(oldest) = self.order.pop_front()
+            && !self.entries.contains_key(&url)
+            && let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, used))| used.get())
+                .map(|(k, _)| k.clone())
         {
-            self.entries.remove(&oldest);
+            self.entries.remove(&oldest_key);
         }
-        self.order.retain(|u| u != &url);
-        self.order.push_back(url.clone());
-        self.entries.insert(url, art);
+        let tick = self.clock.get().wrapping_add(1);
+        self.clock.set(tick);
+        self.entries.insert(url, (art, Cell::new(tick)));
     }
 }
 

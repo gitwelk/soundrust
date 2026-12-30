@@ -10,6 +10,7 @@ use crate::ui::components::{
 use gpui::{
     Context, FontWeight, IntoElement, ParentElement, SharedString, Styled, div, prelude::*, px,
 };
+use std::rc::Rc;
 
 impl SoundrustApp {
     pub(crate) fn render_track_page(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -64,7 +65,7 @@ impl SoundrustApp {
             })
             .collect();
 
-        let seek_cb = self.seek_callback(cx, track.clone(), vec![track.clone()], 0);
+        let seek_cb = self.seek_callback(cx, track.clone(), Rc::from([track.clone()]), 0);
         let track_play = track.clone();
         let track_like = track.clone();
         let track_repost = track.clone();
@@ -204,7 +205,7 @@ impl SoundrustApp {
                             )
                             .child(mirrored_waveform_with_markers(
                                 "track-page-wf",
-                                &samples,
+                                samples,
                                 progress,
                                 68.0,
                                 2.0,
