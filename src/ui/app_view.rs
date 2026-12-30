@@ -518,6 +518,7 @@ impl SoundrustApp {
         });
         let tray = TrayService::new(rt.clone(), TrayState::default(), tray_tx);
         let local_history = config.local_history.clone();
+        let queue_open_on_start = !config.collapse_queue_on_start;
 
         let mut view = Self {
             rt,
@@ -555,8 +556,8 @@ impl SoundrustApp {
             discover_tab_rects: Rc::new(Cell::new(None)),
             likes_tab: LikesTab::Tracks,
             search_tab: SearchTab::All,
-            inspector_open: true,
-            inspector_mounted: Rc::new(Cell::new(true)),
+            inspector_open: queue_open_on_start,
+            inspector_mounted: Rc::new(Cell::new(queue_open_on_start)),
             inspector_tab: InspectorTab::Queue,
             nav_history: vec![NavRoute::Discover],
             nav_history_idx: 0,

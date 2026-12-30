@@ -820,6 +820,8 @@ pub struct AppConfig {
     pub local_history: Vec<Track>,
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
+    #[serde(default)]
+    pub collapse_queue_on_start: bool,
 }
 
 impl Default for AppConfig {
@@ -840,6 +842,7 @@ impl Default for AppConfig {
             equalizer: EqualizerConfig::default(),
             local_history: Vec::new(),
             close_to_tray: true,
+            collapse_queue_on_start: false,
         }
     }
 }
@@ -1191,5 +1194,18 @@ mod tests {
         let json = serde_json::to_string(&parsed).unwrap();
         let reloaded: AppConfig = serde_json::from_str(&json).unwrap();
         assert!(!reloaded.close_to_tray);
+    }
+
+    #[test]
+    fn app_config_collapse_queue_on_start_defaults_false_and_round_trips() {
+        let legacy = r#"{"client_id":null,"oauth_token":null,"volume":0.7,"recent_searches":[]}"#;
+        let mut parsed: AppConfig = serde_json::from_str(legacy).unwrap();
+        assert!(!parsed.collapse_queue_on_start);
+        assert!(!AppConfig::default().collapse_queue_on_start);
+
+        parsed.collapse_queue_on_start = true;
+        let json = serde_json::to_string(&parsed).unwrap();
+        let reloaded: AppConfig = serde_json::from_str(&json).unwrap();
+        assert!(reloaded.collapse_queue_on_start);
     }
 }

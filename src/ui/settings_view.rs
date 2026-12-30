@@ -48,7 +48,7 @@ const SETTINGS_CARDS: &[SettingsCardDef] = &[
         section: SettingsSection::App,
         id: "settings-card-app",
         title: "App Settings",
-        description: "Configure desktop integration and window behavior when closing the app.",
+        description: "Configure desktop integration, window behavior, and startup layout.",
         icon: ICON_APP,
     },
 ];
@@ -163,11 +163,23 @@ impl SoundrustApp {
                 }
             }
             SettingsSection::App => {
-                if self.config.close_to_tray {
-                    (Theme::sc_orange(), "Minimize to tray on close".to_string())
+                let tray_label = if self.config.close_to_tray {
+                    "Minimize to tray"
                 } else {
-                    (Theme::text_muted(), "Quit on close".to_string())
-                }
+                    "Quit on close"
+                };
+                let dot_color = if self.config.close_to_tray || self.config.collapse_queue_on_start
+                {
+                    Theme::sc_orange()
+                } else {
+                    Theme::text_muted()
+                };
+                let label = if self.config.collapse_queue_on_start {
+                    format!("{tray_label} · Queue collapsed")
+                } else {
+                    tray_label.to_string()
+                };
+                (dot_color, label)
             }
         }
     }
@@ -1241,8 +1253,14 @@ impl SoundrustApp {
         let _ = save_config(&self.config);
     }
 
+    pub(crate) fn set_collapse_queue_on_start(&mut self, enabled: bool) {
+        self.config.collapse_queue_on_start = enabled;
+        let _ = save_config(&self.config);
+    }
+
     fn render_app_settings(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let close_to_tray = self.config.close_to_tray;
+        let collapse_queue_on_start = self.config.collapse_queue_on_start;
 
         div()
             .w_full()
@@ -1295,7 +1313,7 @@ impl SoundrustApp {
                                 div()
                                     .text_size(px(13.5))
                                     .text_color(Theme::text_secondary())
-                                    .child("Manage desktop integration and window behavior."),
+                                    .child("Manage desktop integration, window behavior, and startup layout."),
                             ),
                     ),
             )
@@ -1363,6 +1381,72 @@ impl SoundrustApp {
                                                 this.set_close_to_tray(next);
                                                 cx.notify();
                                             })),
+                                    ),
+                            ),
+                    )
+                    .child(hairline_h())
+                    .child(
+                        div()
+                            .px(px(20.0))
+                            .py(px(18.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(16.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(14.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Theme::text_primary())
+                                            .child("Collapse queue on startup"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .text_color(Theme::text_secondary())
+                                            .child(
+                                                "Keep the queue sidebar collapsed by default when Soundrust starts.",
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if collapse_queue_on_start {
+                                                Theme::text_primary()
+                                            } else {
+                                                Theme::text_muted()
+                                            })
+                                            .child(if collapse_queue_on_start {
+                                                "On"
+                                            } else {
+                                                "Off"
+                                            }),
+                                    )
+                                    .child(
+                                        obsidian_switch(
+                                            "app-collapse-queue-switch",
+                                            collapse_queue_on_start,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let next = !this.config.collapse_queue_on_start;
+                                            this.set_collapse_queue_on_start(next);
+                                            cx.notify();
+                                        })),
                                     ),
                             ),
                     ),
