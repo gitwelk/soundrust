@@ -605,14 +605,6 @@ pub struct LibrarySnapshot {
     pub reposted_playlist_ids: Vec<u64>,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct SearchAllResult {
-    pub tracks: Vec<Track>,
-    pub users: Vec<UserSummary>,
-    pub playlists: Vec<Playlist>,
-    pub albums: Vec<Playlist>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackStatus {
     Stopped,

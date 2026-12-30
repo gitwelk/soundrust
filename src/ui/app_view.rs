@@ -5,8 +5,8 @@ use crate::config::{config_path, load_config, save_config};
 use crate::models::{
     AppConfig, ArtistTab, AuthMode, AuthStatus, CHART_GENRES, ChartKind, Comment, CommentSort,
     LibrarySnapshot, LikesTab, NavRoute, NavTab, PagedResult, PlaybackStatus, PlayerSnapshot,
-    Playlist, RepeatMode, ResolvedResource, SearchAllResult, SearchTab, Track, UserProfile,
-    UserSummary, WaveformData, format_seconds,
+    Playlist, RepeatMode, ResolvedResource, SearchTab, Track, UserProfile, UserSummary,
+    WaveformData, format_seconds,
 };
 use crate::oauth::{self, OAuthTokenSet, SOUNDCLOUD_APPS_URL, SOUNDCLOUD_SIGNIN_URL};
 use crate::soundcloud::{SoundCloudClient, fetch_waveform, looks_like_soundcloud_url};
@@ -95,7 +95,6 @@ enum AppMessage {
     OAuthLoginFinished(Result<OAuthTokenSet, String>),
     BrowserSessionImported(Result<ImportedSession, String>),
     CredentialsSaved,
-    SearchAllLoaded(String, Result<SearchAllResult, String>),
     SearchTracksLoaded {
         query: String,
         append: bool,
@@ -165,7 +164,7 @@ enum AppMessage {
     PlaylistDetailLoaded(Result<Playlist, String>),
     PlaylistHydrated(Result<Playlist, String>),
     PlaylistCreated {
-        track_to_add: Option<Track>,
+        track_to_add: Option<Box<Track>>,
         result: Result<Playlist, String>,
     },
     PlaylistUpdated(Result<Playlist, String>),
@@ -1183,7 +1182,7 @@ impl SoundrustApp {
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx.send(AppMessage::PlaylistCreated {
-                track_to_add,
+                track_to_add: track_to_add.map(Box::new),
                 result,
             });
         });
@@ -1439,40 +1438,6 @@ impl SoundrustApp {
                 } else {
                     self.likes_next_href = None;
                     self.playlists_next_href = None;
-                }
-            }
-            AppMessage::SearchAllLoaded(query, res) => {
-                self.loading_search = false;
-                if self.search_query.trim() != query.trim() {
-                    return;
-                }
-                match res {
-                    Ok(all) => {
-                        for t in &all.tracks {
-                            self.request_artwork(t);
-                        }
-                        for u in &all.users {
-                            if let Some(url) = u.display_avatar() {
-                                self.request_artwork_url(url);
-                            }
-                        }
-                        for p in all.playlists.iter().chain(all.albums.iter()) {
-                            if let Some(url) = p.display_artwork() {
-                                self.request_artwork_url(url);
-                            }
-                        }
-                        let target_ok = self.search_tracks.is_empty()
-                            && self.search_users.is_empty()
-                            && self.search_playlists.is_empty()
-                            && self.search_albums.is_empty();
-                        if target_ok {
-                            self.search_tracks = all.tracks;
-                            self.search_users = all.users;
-                            self.search_playlists = all.playlists;
-                            self.search_albums = all.albums;
-                        }
-                    }
-                    Err(err) => self.show_toast(format!("Search error: {err}"), true),
                 }
             }
             AppMessage::SearchTracksLoaded {

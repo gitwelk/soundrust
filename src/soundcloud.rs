@@ -1,6 +1,6 @@
 use crate::models::{
-    AuthMode, AuthStatus, Comment, LibrarySnapshot, PagedResult, Playlist, ResolvedResource,
-    SearchAllResult, Track, Transcoding, UserProfile, UserSummary, WaveformData,
+    AuthMode, AuthStatus, Comment, LibrarySnapshot, PagedResult, Playlist, ResolvedResource, Track,
+    Transcoding, UserProfile, UserSummary, WaveformData,
 };
 use crate::oauth::{self, OAuthTokenSet};
 use anyhow::{Context, Result, anyhow};
@@ -659,89 +659,6 @@ impl SoundCloudClient {
         );
         let json = self.get_json_with_retry(&url, true, true).await?;
         Ok(extract_track_collection(&json))
-    }
-
-    pub async fn search_all(&self, query: &str, limit: usize) -> Result<SearchAllResult> {
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
-            return Ok(SearchAllResult::default());
-        }
-
-        if self.auth_mode().await == AuthMode::OfficialOAuth21 {
-            let (tracks_res, users_res, playlists_res) = tokio::join!(
-                self.search_tracks_page(trimmed, None, limit),
-                self.search_users_page(trimmed, None, 12),
-                self.search_playlists_page(trimmed, None, 12),
-            );
-            let playlists = playlists_res.map(|p| p.items).unwrap_or_default();
-            let (albums, sets): (Vec<_>, Vec<_>) = playlists.into_iter().partition(|p| p.is_album);
-            return Ok(SearchAllResult {
-                tracks: tracks_res.map(|p| p.items).unwrap_or_default(),
-                users: users_res.map(|p| p.items).unwrap_or_default(),
-                playlists: sets,
-                albums,
-            });
-        }
-
-        let cid = self.ensure_client_id().await?;
-        let url = format!(
-            "{API_V2}/search?q={}&limit={limit}&client_id={}",
-            urlencoding::encode(trimmed),
-            urlencoding::encode(&cid)
-        );
-        let send_auth = self.auth_mode().await == AuthMode::ApiV2Token;
-        if let Ok(json) = self.get_json_with_retry(&url, true, send_auth).await
-            && let Some(arr) = json.get("collection").and_then(Value::as_array)
-        {
-            let mut result = SearchAllResult::default();
-            for item in arr {
-                let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
-                match kind {
-                    "user" => result.users.push(parse_user(item)),
-                    "playlist" => {
-                        if let Some(pl) = parse_playlist(item) {
-                            if pl.is_album {
-                                result.albums.push(pl);
-                            } else {
-                                result.playlists.push(pl);
-                            }
-                        }
-                    }
-                    "track" => {
-                        if let Some(tr) = parse_track(item) {
-                            result.tracks.push(tr);
-                        }
-                    }
-                    _ => {
-                        if item.get("username").is_some() && item.get("title").is_none() {
-                            result.users.push(parse_user(item));
-                        } else if let Some(tr) = parse_track(item) {
-                            result.tracks.push(tr);
-                        }
-                    }
-                }
-            }
-            if !result.tracks.is_empty()
-                || !result.users.is_empty()
-                || !result.playlists.is_empty()
-                || !result.albums.is_empty()
-            {
-                return Ok(result);
-            }
-        }
-
-        let (tracks_res, users_res, playlists_res, albums_res) = tokio::join!(
-            self.search_tracks_page(trimmed, None, limit),
-            self.search_users_page(trimmed, None, 12),
-            self.search_playlists_page(trimmed, None, 12),
-            self.search_albums_page(trimmed, None, 12),
-        );
-        Ok(SearchAllResult {
-            tracks: tracks_res.map(|p| p.items).unwrap_or_default(),
-            users: users_res.map(|p| p.items).unwrap_or_default(),
-            playlists: playlists_res.map(|p| p.items).unwrap_or_default(),
-            albums: albums_res.map(|p| p.items).unwrap_or_default(),
-        })
     }
 
     pub async fn search_tracks_page(
