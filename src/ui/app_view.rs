@@ -53,6 +53,16 @@ pub(crate) const STREAM_WAVE_BARS: usize = 44;
 pub(crate) const DOCK_WAVE_BARS: usize = 56;
 pub(crate) const TRACK_WAVE_BARS: usize = 96;
 
+pub(crate) const SETTINGS_TRANSITION_DURATION: Duration = Duration::from_millis(280);
+
+#[derive(Debug, Clone)]
+pub(crate) struct SettingsTransition {
+    pub(crate) from: Option<SettingsSection>,
+    pub(crate) started_at: std::time::Instant,
+    pub(crate) dir: f32,
+    pub(crate) generation: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ActiveInput {
     None,
@@ -248,6 +258,11 @@ pub struct SoundrustApp {
     nav_history_idx: usize,
     nav_transition_gen: u64,
     nav_transition_dir: f32,
+    pub(crate) settings_transition: Option<SettingsTransition>,
+    settings_transition_gen: u64,
+    breadcrumb_transition_gen: u64,
+    breadcrumb_transition_dir: f32,
+    breadcrumb_transition_horizontal: bool,
     last_sidebar_tab_idx: usize,
     pub(crate) active_input: ActiveInput,
 
@@ -484,6 +499,11 @@ impl SoundrustApp {
             nav_history_idx: 0,
             nav_transition_gen: 0,
             nav_transition_dir: 1.0,
+            settings_transition: None,
+            settings_transition_gen: 0,
+            breadcrumb_transition_gen: 0,
+            breadcrumb_transition_dir: 1.0,
+            breadcrumb_transition_horizontal: false,
             last_sidebar_tab_idx: 0,
             active_input: ActiveInput::None,
             search_query: String::new(),
@@ -654,12 +674,39 @@ impl SoundrustApp {
         if let Some(idx) = Self::sidebar_tab_index(to_tab) {
             self.last_sidebar_tab_idx = idx;
         }
+        self.settings_transition = None;
         self.nav_transition_gen = self.nav_transition_gen.wrapping_add(1).max(1);
+        self.breadcrumb_transition_gen = self.breadcrumb_transition_gen.wrapping_add(1).max(1);
+        self.breadcrumb_transition_dir = self.nav_transition_dir;
+        self.breadcrumb_transition_horizontal = false;
+    }
+
+    fn record_settings_transition(&mut self, from: Option<SettingsSection>, dir: f32) {
+        self.settings_transition_gen = self.settings_transition_gen.wrapping_add(1).max(1);
+        self.settings_transition = Some(SettingsTransition {
+            from,
+            started_at: std::time::Instant::now(),
+            dir,
+            generation: self.settings_transition_gen,
+        });
+        self.breadcrumb_transition_gen = self.breadcrumb_transition_gen.wrapping_add(1).max(1);
+        self.breadcrumb_transition_dir = dir;
+        self.breadcrumb_transition_horizontal = true;
     }
 
     fn navigate_route(&mut self, route: NavRoute, push_history: bool) {
+        self.navigate_route_with_dir(route, push_history, None);
+    }
+
+    fn navigate_route_with_dir(
+        &mut self,
+        route: NavRoute,
+        push_history: bool,
+        history_dir: Option<f32>,
+    ) {
         let prev_tab = self.active_tab;
         let next_tab = route.tab();
+        let prev_settings_section = self.settings_section;
         self.record_nav_transition(prev_tab, next_tab);
         self.active_tab = next_tab;
         match &route {
@@ -727,6 +774,19 @@ impl SoundrustApp {
                 self.settings_pointer_pos = None;
             }
             _ => {}
+        }
+        if prev_tab == NavTab::Settings && next_tab == NavTab::Settings {
+            if prev_settings_section != self.settings_section {
+                let dir = history_dir.unwrap_or(match (prev_settings_section, self.settings_section)
+                {
+                    (None, Some(_)) => 1.0,
+                    (Some(_), None) => -1.0,
+                    _ => 1.0,
+                });
+                self.record_settings_transition(prev_settings_section, dir);
+            }
+        } else {
+            self.settings_transition = None;
         }
         if push_history {
             self.nav_history.truncate(self.nav_history_idx + 1);
@@ -814,7 +874,7 @@ impl SoundrustApp {
         if self.nav_history_idx > 0 {
             self.nav_history_idx -= 1;
             let route = self.nav_history[self.nav_history_idx].clone();
-            self.navigate_route(route, false);
+            self.navigate_route_with_dir(route, false, Some(-1.0));
         }
     }
 
@@ -822,7 +882,7 @@ impl SoundrustApp {
         if self.nav_history_idx + 1 < self.nav_history.len() {
             self.nav_history_idx += 1;
             let route = self.nav_history[self.nav_history_idx].clone();
-            self.navigate_route(route, false);
+            self.navigate_route_with_dir(route, false, Some(1.0));
         }
     }
 
@@ -4767,19 +4827,25 @@ impl SoundrustApp {
                 ))
                 .child(block_window_drag(
                     div().min_w_0().overflow_hidden().child({
-                        let nav_gen = self.nav_transition_gen;
-                        let nav_dir = self.nav_transition_dir;
+                        let bc_gen = self.breadcrumb_transition_gen;
+                        let bc_dir = self.breadcrumb_transition_dir;
+                        let bc_horizontal = self.breadcrumb_transition_horizontal;
                         let bc_wrap = div().relative().min_w_0().overflow_hidden().child(breadcrumb);
-                        if nav_gen > 0 {
+                        if bc_gen > 0 {
                             bc_wrap
                                 .with_animation(
-                                    ("topbar-breadcrumb-transition", nav_gen),
-                                    Animation::new(Duration::from_millis(200))
+                                    ("topbar-breadcrumb-transition", bc_gen),
+                                    Animation::new(Duration::from_millis(220))
                                         .with_easing(ease_out_quint()),
                                     move |el, delta| {
                                         let alpha = (delta * 1.2).clamp(0.0, 1.0);
-                                        let offset_y = (1.0 - delta) * 6.0 * nav_dir;
-                                        el.opacity(alpha).top(px(offset_y))
+                                        if bc_horizontal {
+                                            let offset_x = (1.0 - delta) * 8.0 * bc_dir;
+                                            el.opacity(alpha).left(px(offset_x))
+                                        } else {
+                                            let offset_y = (1.0 - delta) * 6.0 * bc_dir;
+                                            el.opacity(alpha).top(px(offset_y))
+                                        }
                                     },
                                 )
                                 .into_any_element()

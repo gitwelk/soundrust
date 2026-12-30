@@ -1,14 +1,14 @@
 use crate::models::{AuthMode, NavTab, SettingsSection};
 use crate::oauth::{self, SOUNDCLOUD_APPS_URL, SOUNDCLOUD_SIGNIN_URL};
 use crate::theme::Theme;
-use crate::ui::app_view::{ActiveInput, SoundrustApp};
+use crate::ui::app_view::{ActiveInput, SETTINGS_TRANSITION_DURATION, SoundrustApp};
 use crate::ui::components::{
     ICON_ARROW_LEFT, ICON_ARROW_RIGHT, ICON_AUTH, ICON_EXTERNAL, artist_avatar, hairline_h,
     obsidian_btn, obsidian_well, primary_cta_btn, spotlight_card,
 };
 use gpui::{
-    Context, FontWeight, IntoElement, MouseMoveEvent, ParentElement, SharedString, Styled, div,
-    prelude::*, px, svg,
+    Animation, AnimationExt, AnyElement, Context, FontWeight, IntoElement, MouseMoveEvent,
+    ParentElement, SharedString, Styled, div, ease_out_quint, prelude::*, px, svg,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -37,9 +37,88 @@ const SETTINGS_CARDS: &[SettingsCardDef] = &[SettingsCardDef {
 
 impl SoundrustApp {
     pub(crate) fn render_settings(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        match self.settings_section {
+        if self
+            .settings_transition
+            .as_ref()
+            .is_some_and(|tr| tr.started_at.elapsed() >= SETTINGS_TRANSITION_DURATION)
+        {
+            self.settings_transition = None;
+        }
+
+        let current = self.settings_section;
+        let Some(tr) = self.settings_transition.clone() else {
+            return self.render_settings_panel(current, cx).into_any_element();
+        };
+
+        let dir = tr.dir;
+        let tr_gen = tr.generation;
+        let outgoing_el = self.render_settings_panel(tr.from, cx);
+        let incoming_el = self.render_settings_panel(current, cx);
+
+        div()
+            .relative()
+            .w_full()
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w_full()
+                    .child(outgoing_el)
+                    .with_animation(
+                        ("settings-panel-out", tr_gen),
+                        Animation::new(SETTINGS_TRANSITION_DURATION).with_easing(ease_out_quint()),
+                        move |el, delta| {
+                            let alpha = (1.0 - delta * 1.45).clamp(0.0, 1.0);
+                            let offset_x = if dir > 0.0 {
+                                -20.0 * delta
+                            } else {
+                                28.0 * delta
+                            };
+                            el.opacity(alpha).left(px(offset_x))
+                        },
+                    ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .child(incoming_el)
+                    .with_animation(
+                        ("settings-panel-in", tr_gen),
+                        Animation::new(SETTINGS_TRANSITION_DURATION).with_easing(ease_out_quint()),
+                        move |el, delta| {
+                            let alpha = (delta * 1.25).clamp(0.0, 1.0);
+                            let offset_x = if dir > 0.0 {
+                                28.0 * (1.0 - delta)
+                            } else {
+                                -20.0 * (1.0 - delta)
+                            };
+                            el.opacity(alpha).left(px(offset_x))
+                        },
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_settings_panel(
+        &mut self,
+        section: Option<SettingsSection>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match section {
             None => self.render_settings_overview(cx).into_any_element(),
-            Some(SettingsSection::Auth) => self.render_auth_settings(cx).into_any_element(),
+            Some(section) => self.render_settings_section(section, cx),
+        }
+    }
+
+    fn render_settings_section(
+        &mut self,
+        section: SettingsSection,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match section {
+            SettingsSection::Auth => self.render_auth_settings(cx).into_any_element(),
         }
     }
 
@@ -205,8 +284,10 @@ impl SoundrustApp {
                         .w(px(336.0))
                         .min_h(px(172.0))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_settings_section(section);
-                            cx.notify();
+                            if this.settings_section.is_none() {
+                                this.open_settings_section(section);
+                                cx.notify();
+                            }
                         }))
                     })),
             )
